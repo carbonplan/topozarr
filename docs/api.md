@@ -8,7 +8,7 @@ The public API has five parts:
 - `recommend_encoding` returns the chunk and shard encoding for a single-resolution dataset.
 - `ZarrLayerVarConfig` holds optional visualization hints.
 
-`CoarseningMethod` is the `Literal["mean", "max", "min", "sum", "nearest"]` alias accepted by `create_pyramid(method=...)`. `nearest` keeps the top-left cell of each window, for categorical data. A test keeps the alias equal to `topozarr_core.METHODS`, the installed kernel's own list.
+`CoarseningMethod` is the `Literal["mean", "max", "min", "sum", "nearest", "mode"]` alias accepted by `create_pyramid(method=...)`. `nearest` keeps the top-left cell of each window, and `mode` keeps the most frequent value, both for categorical data. `mode` is chained level by level, so coarse levels can differ from the source majority (see [Coarsening methods](design.md#coarsening-methods)). A test keeps the alias equal to `topozarr_core.METHODS`, the installed kernel's own list.
 
 ::: topozarr.coarsen.create_pyramid
 

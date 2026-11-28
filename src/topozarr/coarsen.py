@@ -91,11 +91,11 @@ def build_level_templates(
     x_dim: str,
     y_dim: str,
 ) -> dict[int, xr.Dataset]:
-    # mean/max/min/sum/nearest are composable, so each level coarsens from the
-    # prior (coarser) level by the per-step ratio (nearest corner-picks, and
-    # corner-of-corners == corner-of-native). NOTE: median/mode are NOT
-    # composable -- were either added, levels would have to reduce from native
-    # instead, which this chaining cannot express.
+    # Each level coarsens the prior one by the per-step ratio. Against reducing
+    # from native: nearest composes exactly; max/min do with skipna; sum does
+    # unless a signed integer saturates; mean can drift (missing data, integer
+    # rounding); mode can pick a different class. Chaining keeps memory per
+    # level bounded and the output independent of the tile pass depth.
     levels = [ds]
     for prev_factor, factor in zip(factors[:-1], factors[1:]):
         step = factor // prev_factor
@@ -233,7 +233,12 @@ def create_pyramid(
             (keeps the top-left cell of each window) — use it for categorical
             data such as class codes or masks, where averaging invents values.
             It ignores fill values, and a class present only away from window
-            corners can vanish at coarse zoom.
+            corners can vanish at coarse zoom. ``mode`` keeps the most frequent
+            value of each window (ties go to the lowest value),
+            skipping fill values. Each level takes the mode of the previous
+            level, not of the source, so levels past the first can differ from
+            the true majority; ``factors=[1, N]`` gives an exact single level.
+            ``as_datatree`` does not support it.
         target_chunk_bytes: Target uncompressed size per chunk (default ~500 KB).
         chunks_per_shard: Number of chunks per shard along each spatial dimension
             (e.g. ``4`` → 4×4 = 16 chunks per shard, ~8 MB). Must be a power

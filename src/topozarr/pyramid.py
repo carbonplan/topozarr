@@ -29,11 +29,11 @@ from .engine import (
 )
 from .metadata import level_group_attrs, strip_geozarr_attrs
 
-CoarseningMethod = Literal["mean", "max", "min", "sum", "nearest"]
+CoarseningMethod = Literal["mean", "max", "min", "sum", "nearest", "mode"]
 
 # Methods `xarray.coarsen` can express, for the as_datatree path. `nearest` is
-# absent because xarray has no such reduction -- _decimate covers it. A kernel
-# method missing from both is rejected rather than dispatched blindly.
+# absent because xarray has no such reduction -- _decimate covers it. `mode`
+# has neither, so as_datatree refuses it rather than dispatching blindly.
 XR_COARSEN_METHODS = frozenset({"mean", "max", "min", "sum"})
 
 
