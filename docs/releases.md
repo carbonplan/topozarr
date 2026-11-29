@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.4.1
+
+### Added
+
+- `mode` coarsening method for categorical data. Each window keeps its most
+  frequent value, skipping fill values, with ties going to the lowest value.
+  Levels are chained like the other methods, so levels past the first can
+  differ from the majority of the source cells; build an exact level in one
+  step with `factors=[1, N]`. `as_datatree` raises for `mode`.
+
+### Changed
+
+- Requires `topozarr-core==0.4.1`.
+
 ## 0.4.0
 
 ### Fixed

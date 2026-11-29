@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import xarray as xr
 import zarr
+from topozarr_core import block_reduce
 
 from topozarr.coarsen import create_pyramid
 from topozarr.metadata import ZarrLayerVarConfig
@@ -130,6 +131,36 @@ def test_as_datatree_nearest_matches_native(create_dataset):
         # datatree coords must match the written template coords exactly
         np.testing.assert_allclose(dt[lvl].ds.x.values, native_dt[lvl].ds.x.values)
         np.testing.assert_allclose(dt[lvl].ds.y.values, native_dt[lvl].ds.y.values)
+
+
+def test_pyramid_write_mode_categorical(create_dataset):
+    ds = create_dataset(nx=32, ny=32)
+    rng = np.random.default_rng(5)
+    classes = np.array([10, 20, 30, 80], dtype="u1")
+    # 2x2 blocks with some noise, so windows have clear majorities
+    codes = np.repeat(np.repeat(rng.choice(classes, (16, 16)), 2, 0), 2, 1)
+    noise = rng.random(codes.shape) < 0.2
+    codes[noise] = rng.choice(classes, noise.sum())
+    ds["elevation"] = (("y", "x"), codes)
+
+    store = zarr.storage.MemoryStore()
+    create_pyramid(ds, levels=4, method="mode").write(store)
+    dt = xr.open_datatree(store, engine="zarr", consolidated=False)
+    expected = codes
+    for lvl in range(1, 4):
+        got = dt[str(lvl)].ds.elevation.values
+        expected = block_reduce(expected, (2, 2), "mode")
+        assert got.dtype == np.dtype("u1")
+        assert set(np.unique(got)) <= set(classes)  # only real classes
+        np.testing.assert_array_equal(got, expected)  # chained, level by level
+
+    # a single step from native is the exact window mode
+    sparse = zarr.storage.MemoryStore()
+    create_pyramid(ds, factors=[1, 4], method="mode").write(sparse)
+    one_step = xr.open_datatree(sparse, engine="zarr", consolidated=False)
+    np.testing.assert_array_equal(
+        one_step["1"].ds.elevation.values, block_reduce(codes, (4, 4), "mode")
+    )
 
 
 def test_crs_enforcement(create_dataset):
@@ -491,7 +522,7 @@ def test_method_literal_matches_kernel():
     assert set(get_args(CoarseningMethod)) == set(topozarr_core.METHODS)
 
 
-@pytest.mark.parametrize("method", ["median", "mode", "Mean", "", "avg"])
+@pytest.mark.parametrize("method", ["median", "Mean", "", "avg"])
 def test_invalid_method_raises_at_plan_time(create_dataset, method):
     with pytest.raises(ValueError, match="method must be one of"):
         create_pyramid(create_dataset(), levels=2, method=method)
@@ -528,7 +559,7 @@ def test_invalid_method_rejected_on_construction(create_dataset):
         )
 
 
-@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest"])
+@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest", "mode"])
 def test_every_kernel_method_is_accepted(create_dataset, method):
     pyramid = create_pyramid(create_dataset(), levels=2, method=method)
     pyramid.write(zarr.storage.MemoryStore())
@@ -699,9 +730,8 @@ def test_as_datatree_leaves_non_spatial_vars_alone(create_dataset):
 
 
 def test_as_datatree_rejects_unexpressible_method(create_dataset):
-    pyramid = create_pyramid(create_dataset(nx=8, ny=8), levels=2)
-    pyramid.method = "mode"  # a kernel method with no xarray.coarsen equivalent
-    assert "mode" not in XR_COARSEN_METHODS
+    pyramid = create_pyramid(create_dataset(nx=8, ny=8), levels=2, method="mode")
+    assert "mode" not in XR_COARSEN_METHODS  # no xarray.coarsen equivalent
     with pytest.raises(NotImplementedError, match="as_datatree cannot express"):
         pyramid.as_datatree()
 
@@ -887,7 +917,7 @@ def _store_bytes(store: zarr.storage.MemoryStore) -> dict[str, bytes]:
     return {k: v.to_bytes() for k, v in store._store_dict.items()}
 
 
-@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest"])
+@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest", "mode"])
 @pytest.mark.parametrize("dtype,fill", [("f4", float("nan")), ("i2", 0), ("f8", None)])
 @pytest.mark.parametrize("factors", [[1, 2, 4, 8], [1, 4, 16], [1, 3, 6]])
 @pytest.mark.parametrize("shard", [None, 16])
@@ -895,7 +925,11 @@ def test_tiles_match_level_by_level(method, dtype, fill, factors, shard):
     # ragged shape so trailing tiles hold partial windows at every level
     ny, nx = 203, 331
     rng = np.random.default_rng(1)
-    data = ((rng.random((2, ny, nx)) - 0.5) * 200).astype(dtype)
+    data = (rng.random((2, ny, nx)) - 0.5) * 200
+    if method == "mode":
+        # five classes, none equal to the fill, so windows hold majorities
+        data = np.round(data / 50) * 50 + 7
+    data = data.astype(dtype)
     if fill is not None:
         data[:, : ny // 2, : nx // 2] = fill  # all-fill tiles exercise skipping
         data[rng.random(data.shape) < 0.2] = fill

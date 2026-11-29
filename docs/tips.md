@@ -7,7 +7,8 @@ This page collects input requirements, performance settings, and a few problems 
 `create_pyramid` checks these when it builds the plan, so a bad input should fail
 before anything is written:
 
-- **`method`** must be one of `mean`, `max`, `min`, `sum`, `nearest`.
+- **`method`** must be one of `mean`, `max`, `min`, `sum`, `nearest`, `mode`.
+  `as_datatree` does not support `mode`.
 - **Spatial coordinates must be 1-D** and uniformly spaced. Curvilinear grids
   (a 2-D `lat(y, x)` / `lon(y, x)`) are rejected, because each level is described
   by [one affine transform](geozarr.md#spatial).

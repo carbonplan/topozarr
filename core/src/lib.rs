@@ -15,6 +15,7 @@ enum Method {
     Min,
     Sum,
     Nearest,
+    Mode,
 }
 
 impl Method {
@@ -27,6 +28,7 @@ impl Method {
         ("min", Method::Min),
         ("sum", Method::Sum),
         ("nearest", Method::Nearest),
+        ("mode", Method::Mode),
     ];
 
     fn names() -> Vec<&'static str> {
@@ -150,12 +152,14 @@ fn all_missing_result<T: Element>(fill: Option<T>) -> T {
     fill.or_else(T::nan).unwrap_or(T::ZERO)
 }
 
-/// Reduce one window, given its elements in row-major order.
+/// Reduce one window, given its elements in row-major order. `counts` is
+/// scratch for `Mode`, reused across windows to avoid an allocation each.
 fn reduce_window<T: Element>(
     mut w: impl Iterator<Item = T>,
     method: Method,
     fill: Option<T>,
     skipna: bool,
+    counts: &mut Vec<(T, usize)>,
 ) -> T {
     match method {
         // corner-pick decimation: fill/skipna do not apply, which keeps the
@@ -208,6 +212,36 @@ fn reduce_window<T: Element>(
             }
             best.unwrap_or_else(|| all_missing_result(fill))
         }
+        Method::Mode => {
+            counts.clear();
+            // shortcut: linear scan, O(cells x distinct values) per window;
+            // hash or sort if continuous data in large windows matters
+            for v in w {
+                if skipna {
+                    if is_missing(v, fill) {
+                        continue;
+                    }
+                } else if v.is_nan() {
+                    return v;
+                }
+                match counts.iter_mut().find(|(seen, _)| *seen == v) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((v, 1)),
+                }
+            }
+            // ties go to the lowest value, so results do not depend on position
+            counts
+                .iter()
+                .copied()
+                .reduce(|best, c| {
+                    if c.1 > best.1 || (c.1 == best.1 && c.0 < best.0) {
+                        c
+                    } else {
+                        best
+                    }
+                })
+                .map_or_else(|| all_missing_result(fill), |(v, _)| v)
+        }
     }
 }
 
@@ -256,7 +290,9 @@ fn reduce_generic<T: Element>(
     let mut out = ArrayD::<T>::from_elem(IxDyn(out_shape), T::ZERO);
     Zip::from(&mut out)
         .and(a.exact_chunks(IxDyn(window)))
-        .par_for_each(|o, w| *o = reduce_window(w.iter().copied(), method, fill, skipna));
+        .par_for_each(|o, w| {
+            *o = reduce_window(w.iter().copied(), method, fill, skipna, &mut Vec::new())
+        });
     out
 }
 
@@ -278,11 +314,12 @@ fn reduce_rows<T: Element>(
     let mut out = vec![T::ZERO; out_shape.iter().product()];
     out.par_chunks_mut(ow).enumerate().for_each(|(r, row)| {
         let top = (r / oh) * h + (r % oh) * sy;
+        let mut counts = Vec::new();
         for (ox, o) in row.iter_mut().enumerate() {
             let x0 = ox * sx;
             let win =
                 (top..top + sy).flat_map(|y| src[y * w + x0..y * w + x0 + sx].iter().copied());
-            *o = reduce_window(win, method, fill, skipna);
+            *o = reduce_window(win, method, fill, skipna, &mut counts);
         }
     });
     ArrayD::from_shape_vec(IxDyn(out_shape), out).expect("out_shape matches buffer")
@@ -486,6 +523,22 @@ mod tests {
         ArrayD::from_shape_vec(IxDyn(shape), flat).unwrap()
     }
 
+    // few distinct values, so `mode` sees real majorities and ties
+    fn classes(shape: &[usize]) -> ArrayD<f64> {
+        let n = shape.iter().product::<usize>();
+        let flat = (0..n)
+            .map(|i| match (i * i * 7 + i * 3) % 11 {
+                0 => f64::NAN,
+                1 => 0.0,
+                k => [10.0, 20.0, 30.0][k % 3],
+            })
+            .collect();
+        ArrayD::from_shape_vec(IxDyn(shape), flat).unwrap()
+    }
+
+    type Input = fn(&[usize]) -> ArrayD<f64>;
+    const INPUTS: [Input; 2] = [sample, classes];
+
     fn same(a: &ArrayD<f64>, b: &ArrayD<f64>) -> bool {
         a.shape() == b.shape()
             && a.iter()
@@ -513,8 +566,11 @@ mod tests {
 
     #[test]
     fn row_fast_path_matches_generic() {
-        for shape in ND_SHAPES {
-            let a = sample(shape);
+        for (shape, input) in ND_SHAPES
+            .iter()
+            .flat_map(|&s| INPUTS.map(|input| (s, input)))
+        {
+            let a = input(shape);
             for &(_, method) in Method::ALL {
                 for (sy, sx) in [(2, 2), (3, 2), (8, 4)] {
                     let stride = unit_leading(shape.len(), sy, sx);
@@ -537,9 +593,12 @@ mod tests {
     #[test]
     fn nd_matches_folded_3d() {
         // leading unit-stride axes are independent, so folding them is a no-op
-        for shape in [&[2usize, 3, 2, 8, 10][..], &[2, 1, 3, 2, 7, 9]] {
+        for (shape, input) in [&[2usize, 3, 2, 8, 10][..], &[2, 1, 3, 2, 7, 9]]
+            .into_iter()
+            .flat_map(|s| INPUTS.map(|input| (s, input)))
+        {
             let nd = shape.len();
-            let a = sample(shape);
+            let a = input(shape);
             let lead = shape[..nd - 2].iter().product::<usize>();
             let folded = a
                 .view()
@@ -561,8 +620,11 @@ mod tests {
         // stride > 1 on leading axes forces the generic path; compare against a
         // per-output-cell window slice
         let shape = [3usize, 4, 2, 7, 9];
-        let a = sample(&shape);
-        for stride in [[2usize, 1, 1, 2, 2], [3, 2, 2, 3, 2], [1, 4, 1, 8, 4]] {
+        for (stride, input) in [[2usize, 1, 1, 2, 2], [3, 2, 2, 3, 2], [1, 4, 1, 8, 4]]
+            .into_iter()
+            .flat_map(|s| INPUTS.map(|input| (s, input)))
+        {
+            let a = input(&shape);
             let window: Vec<usize> = shape.iter().zip(&stride).map(|(&n, &s)| s.min(n)).collect();
             for &(_, method) in Method::ALL {
                 for (fill, skipna) in CASES {
@@ -573,7 +635,7 @@ mod tests {
                             let s = o[k] * window[k];
                             ndarray::Slice::from(s..s + window[k])
                         });
-                        reduce_window(w.iter().copied(), method, fill, skipna)
+                        reduce_window(w.iter().copied(), method, fill, skipna, &mut Vec::new())
                     });
                     assert!(
                         same(&out, &expect),
@@ -759,6 +821,64 @@ mod tests {
         );
         let one_step = reduce(a.view(), &[4, 4], Method::Nearest, None, true);
         assert_eq!(two_step, one_step);
+    }
+
+    #[test]
+    fn mode_picks_majority_and_lowest_on_ties() {
+        let mode = |vals: [u8; 4]| {
+            let a = ArrayD::from_shape_vec(IxDyn(&[2, 2]), vals.to_vec()).unwrap();
+            reduce(a.view(), &[2, 2], Method::Mode, None, true)[[0, 0]]
+        };
+        assert_eq!(mode([10, 80, 80, 80]), 80);
+        assert_eq!(mode([10, 80, 80, 20]), 80);
+        // ties keep the lowest value, not the first cell
+        assert_eq!(mode([80, 10, 10, 80]), 10);
+        assert_eq!(mode([40, 10, 30, 20]), 10);
+    }
+
+    #[test]
+    fn mode_skips_missing() {
+        let a = array![[255u8, 255], [255, 3]].into_dyn();
+        assert_eq!(
+            reduce(a.view(), &[2, 2], Method::Mode, Some(255), true)[[0, 0]],
+            3
+        );
+        // without skipna the fill is an ordinary class
+        assert_eq!(
+            reduce(a.view(), &[2, 2], Method::Mode, Some(255), false)[[0, 0]],
+            255
+        );
+        let b = array![[f64::NAN, f64::NAN], [f64::NAN, 2.0]].into_dyn();
+        assert_eq!(
+            reduce(b.view(), &[2, 2], Method::Mode, None, true)[[0, 0]],
+            2.0
+        );
+        assert!(reduce(b.view(), &[2, 2], Method::Mode, None, false)[[0, 0]].is_nan());
+        let c = array![[7i32, 7], [7, 7]].into_dyn();
+        assert_eq!(
+            reduce(c.view(), &[2, 2], Method::Mode, Some(7), true)[[0, 0]],
+            7
+        );
+        let d = array![[f64::NAN, f64::NAN]].into_dyn();
+        assert!(reduce(d.view(), &[2, 2], Method::Mode, None, true)[[0, 0]].is_nan());
+    }
+
+    #[test]
+    fn mode_does_not_compose() {
+        // 10 wins three quadrants 2-1-1, but 80 has more cells overall. This
+        // is the limitation documented for chained levels.
+        let a = array![
+            [10u8, 10, 10, 10],
+            [80, 20, 80, 20],
+            [10, 10, 80, 80],
+            [80, 20, 80, 80]
+        ]
+        .into_dyn();
+        let level1 = reduce(a.view(), &[2, 2], Method::Mode, None, true);
+        assert_eq!(level1, array![[10u8, 10], [10, 80]].into_dyn());
+        let chained = reduce(level1.view(), &[2, 2], Method::Mode, None, true);
+        let native = reduce(a.view(), &[4, 4], Method::Mode, None, true);
+        assert_eq!((chained[[0, 0]], native[[0, 0]]), (10, 80));
     }
 
     #[test]

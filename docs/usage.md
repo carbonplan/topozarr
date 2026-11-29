@@ -50,12 +50,12 @@ pyramid = create_pyramid(
     levels=3,
     x_dim="lon",
     y_dim="lat",
-    method="mean",  # "mean" (default) | "max" | "min" | "sum" | "nearest"
+    method="mean",  # "mean" (default) | "max" | "min" | "sum" | "nearest" | "mode"
 )
 pyramid.write("pyramid.zarr")
 ```
 
-For land cover, masks, or other class codes, use `method="nearest"` so that averaging doesn't invent new classes (see [Categorical data](examples/categorical.md)).
+For land cover, masks, or other class codes, use `method="nearest"` or `method="mode"` so that averaging doesn't invent new classes (see [Categorical data](examples/categorical.md)). `mode` builds each level from the one before, so coarse levels can differ from the source majority (see [Coarsening methods](design.md#coarsening-methods)).
 
 ## Open as a DataTree
 

@@ -10,7 +10,7 @@ from topozarr.coarsen import create_pyramid
 from topozarr.metadata import ALL_CONVENTIONS, PROJ_CONVENTION, SPATIAL_CONVENTION
 
 
-@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest"])
+@pytest.mark.parametrize("method", ["mean", "max", "min", "sum", "nearest", "mode"])
 def test_resampling_method(create_dataset, method):
     pyramid = create_pyramid(create_dataset(), levels=3, method=method)
     layout = pyramid.attrs["multiscales"]["layout"]

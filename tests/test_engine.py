@@ -1,5 +1,6 @@
 """Kernel and driver parity tests against xarray.coarsen(boundary="trim")."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -15,17 +16,18 @@ from topozarr.coarsen import create_pyramid
 from topozarr.engine import copy_region_shape, downsample_level
 
 # Methods with an xarray.coarsen equivalent, so a reference can be computed.
-# `nearest` is excluded because xarray has no such reduction -- it is covered
-# by the dedicated _nearest_reference tests below. Kept as a subset of the
-# kernel's own list rather than a fourth hand-written copy.
-XR_METHODS = [m for m in METHODS if m != "nearest"]
+# `nearest` and `mode` are excluded because xarray has no such reduction --
+# they are covered by _nearest_reference and _mode_reference below. Kept as a
+# subset of the kernel's own list rather than a fourth hand-written copy.
+NON_XR_METHODS = {"nearest", "mode"}
+XR_METHODS = [m for m in METHODS if m not in NON_XR_METHODS]
 
 
 def test_xr_methods_are_kernel_methods():
     """Guard the exclusion list: anything new in the kernel is either
     xarray-comparable (and belongs in XR_METHODS) or needs its own reference."""
     assert set(XR_METHODS) <= set(METHODS)
-    assert set(METHODS) - set(XR_METHODS) == {"nearest"}
+    assert set(METHODS) - set(XR_METHODS) == NON_XR_METHODS
 
 
 def _xr_reference(a: np.ndarray, stride: tuple[int, ...], method: str) -> np.ndarray:
@@ -176,6 +178,48 @@ def test_block_reduce_nearest_ignores_fill():
     a = np.array([[255, 2], [3, 4]], dtype="u1")
     got = block_reduce(a, (2, 2), "nearest", fill_value=255)
     np.testing.assert_array_equal(got, np.array([[255]], dtype="u1"))
+
+
+def _mode_reference(
+    a: np.ndarray, stride: tuple[int, ...], fill_value: float | int | None = None
+) -> np.ndarray:
+    # most frequent non-missing value per trimmed window, lowest on ties
+    window = tuple(min(s, n) for n, s in zip(a.shape, stride))
+    out_shape = tuple(max(n // s, 1) for n, s in zip(a.shape, stride))
+    out = np.empty(out_shape, a.dtype)
+    for idx in np.ndindex(out_shape):
+        w = a[tuple(slice(i * s, i * s + s) for i, s in zip(idx, window))].ravel()
+        valid = [
+            v
+            for v in w.tolist()
+            if not (v != v or (fill_value is not None and v == fill_value))
+        ]
+        counts = Counter(valid)
+        if not counts:
+            out[idx] = np.nan if fill_value is None else fill_value
+        else:
+            out[idx] = min(counts, key=lambda v: (-counts[v], v))
+    return out
+
+
+@pytest.mark.parametrize("shape", [(8, 8), (101, 100), (7, 5), (3,), (2, 3, 8, 8)])
+@pytest.mark.parametrize("dtype", ["u1", "i2", "i8", "f4", "f8"])
+def test_block_reduce_mode_matches_reference(shape, dtype):
+    rng = np.random.default_rng(3)
+    a = rng.choice(np.array([10, 20, 30, 80, 255]), shape).astype(dtype)
+    stride = tuple(2 if i >= len(shape) - 2 else 1 for i in range(len(shape)))
+    got = block_reduce(a, stride, "mode", fill_value=255)
+    np.testing.assert_array_equal(got, _mode_reference(a, stride, 255))
+    np.testing.assert_array_equal(
+        block_reduce(a, stride, "mode"), _mode_reference(a, stride)
+    )
+    assert got.dtype == a.dtype
+
+
+def test_block_reduce_mode_skips_nan_and_ties_lowest():
+    a = np.array([[np.nan, 2.0, 7.0, 3.0], [2.0, np.nan, 3.0, 7.0]])
+    np.testing.assert_array_equal(block_reduce(a, (2, 2), "mode"), [[2.0, 3.0]])
+    assert np.isnan(block_reduce(a, (2, 2), "mode", skipna=False)[0, 0])
 
 
 def test_block_reduce_smaller_than_stride():
@@ -449,6 +493,11 @@ def test_block_reduce_matches_xarray_nd(case, method):
     )
     np.testing.assert_array_equal(
         block_reduce(a, stride, "nearest"), _nearest_reference(a, stride)
+    )
+    # few distinct values, so windows hold real majorities and ties
+    classes = np.where(np.isnan(a), a, np.round(a / 500) * 500).astype(a.dtype)
+    np.testing.assert_array_equal(
+        block_reduce(classes, stride, "mode"), _mode_reference(classes, stride)
     )
 
 

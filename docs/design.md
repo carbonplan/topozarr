@@ -64,10 +64,13 @@ workers.
 | `max`, `min` | Window maximum or minimum | Peaks and extents |
 | `sum` | Window sum | Counts and totals |
 | `nearest` | Top-left cell of the window | Categorical data (class codes, masks) |
+| `mode` | Most frequent value in the window | Categorical data, keeping the majority class |
 
 - **Missing values:** NaN and `_FillValue` are skipped. A window with only
   missing values gives 0 for `sum` and the fill value (or NaN) for the other
   methods. `nearest` ignores both and copies the cell as is.
+- **Ties:** when `mode` finds two or more values equally often, it keeps the
+  lowest value, so the result does not depend on where cells sit.
 - **Dtypes:** 8 to 64 bit signed and unsigned integers, `f32`, and `f64`
   (`topozarr_core.DTYPES`). `write` raises on anything else before it
   touches the store. Integers stay integers (unlike `xarray.coarsen`, which
@@ -78,3 +81,37 @@ workers.
 <div class="tz-figure">
 --8<-- "docs/assets/figures/trim.svg"
 </div>
+
+!!! warning "Levels are built from the level before"
+
+    Each level is coarsened from the previous level, not from the source. For
+    `nearest` this is exact, and `max` and `min` give the same result as a
+    single step. `mean` can drift where windows have missing values or
+    integer results round. `mode` can pick a different class: it takes the
+    mode of modes, which is not always the majority of the source cells.
+
+    In this 4 x 4 example, `10` wins three of the four 2 x 2 windows, so the
+    chained result is `10`. Over all 16 cells, `80` is the majority (7 cells
+    against 6).
+
+    ```
+    10 10 10 10        10 10
+    80 20 80 20   ->   10 80   ->   10   (single 4 x 4 step: 80)
+    10 10 80 80
+    80 20 80 80
+    ```
+
+    The first coarsened level is always exact. For an exact `mode` at a
+    coarser level, build it in one step with `factors`, for example
+    `factors=[1, 8]`. Levels from `mode` always hold real classes.
+
+!!! warning "Classes grow into nodata"
+
+    Missing cells are skipped, so a window keeps any valid value it has. One
+    valid cell among 255 missing ones fills a whole cell at 16x. This affects
+    coastlines and tile edges with `mode`, `mean`, `max`, and `min`. `nearest`
+    copies the corner cell, missing or not, so it does not do this.
+
+`mode` has no `xarray.coarsen` equivalent, so
+[`as_datatree`](api.md#topozarr.pyramid.Pyramid.as_datatree) raises for it. Use
+`write`.

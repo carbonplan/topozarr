@@ -1,12 +1,12 @@
 # Categorical data
 
-Land cover maps, masks, and other categorical data store class codes, not quantities, so averaging them invents classes that don't exist. For example, a window with one tree cover cell (`10`) and three water cells (`80`) averages to `62`, which isn't a class at all. For this kind of data, use `method="nearest"`, which keeps the top-left cell of each window.
+Land cover maps, masks, and other categorical data store class codes, not quantities, so averaging them invents classes that don't exist. For example, a window with one tree cover cell (`10`) and three water cells (`80`) averages to `62`, which isn't a class at all. For this kind of data, use `method="nearest"`, which keeps the top-left cell of each window, or `method="mode"`, which keeps the most frequent class.
 
 <div class="tz-figure">
 --8<-- "docs/assets/figures/categorical.svg"
 </div>
 
-This example uses a small window of an [ESA WorldCover](https://esa-worldcover.org) 2021 tile over Missoula, Montana, read lazily with [rioxarray](https://corteva.github.io/rioxarray/). We build a pyramid with both `nearest` and `mean` and compare the results.
+This example uses a small window of an [ESA WorldCover](https://esa-worldcover.org) 2021 tile over Missoula, Montana, read lazily with [rioxarray](https://corteva.github.io/rioxarray/). We build a pyramid with `nearest`, `mode`, and `mean` and compare the results.
 
 ```python exec="on" session="categorical"
 # hidden: render CarbonPlan-themed light and dark figures inline
@@ -57,7 +57,7 @@ Build a pyramid with each method and open the coarsest level (8x coarser than th
 from topozarr import create_pyramid
 
 coarse = {}
-for method in ["nearest", "mean"]:
+for method in ["nearest", "mode", "mean"]:
     create_pyramid(ds, levels=4, method=method).write(f"{method}.zarr")
     dt = xr.open_datatree(f"{method}.zarr", engine="zarr", consolidated=False, mask_and_scale=False)
     coarse[method] = dt["3"].landcover
@@ -67,7 +67,7 @@ coarse.to_dataset()
 print(html_repr(coarse.to_dataset()))  # markdown-exec: hide
 ```
 
-`nearest` returns only real classes. `mean` keeps the dtype, but it fills the boundaries between classes with codes that aren't classes (red in the plot below):
+`nearest` and `mode` return only real classes. `mean` keeps the dtype, but it fills the boundaries between classes with codes that aren't classes (red in the plot below):
 
 ```python exec="on" source="above" session="categorical" result="text"
 classes = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
@@ -97,12 +97,20 @@ def plot(mode):
 show(plot)
 ```
 
-There is a trade-off. `nearest` samples one cell per window, so a rare class that seldom lands on a window's corner can shrink or disappear at coarser levels.
+There is a trade-off. `nearest` samples one cell per window, so a rare class that seldom lands on a window's corner can shrink or disappear at coarser levels. `mode` keeps the majority class of each window instead, so it follows the class makeup of the source more closely, but it has limits of its own.
+
+## Limits of mode
+
+- **Levels are chained.** Each level takes the mode of the level before, not of the source. The first coarsened level is exact, and coarser levels can pick a different class than the source majority, more often where classes are mixed at small scales. For an exact level, build it in one step, for example `factors=[1, 8]`. See [Coarsening methods](../design.md#coarsening-methods) for a worked example.
+- **Ties go to the lowest code.** When two classes are equally common in a window, `mode` keeps the lower class code. Ties are common in 2 x 2 windows, so low codes gain ground: in WorldCover, tree cover (`10`) beats water (`80`) in a 2-2 split.
+- **Classes grow into nodata.** Missing cells are skipped, so a single valid cell can fill a whole coarse cell along coastlines and data edges.
+- **The fill value is never a class.** A declared `_FillValue` is skipped. If that value is a real class, as `0` is in WorldCover, drop the attribute first, as this page does.
+- **No `as_datatree`.** `mode` runs only in `Pyramid.write`.
 
 ```python exec="on" session="categorical"
 # hidden: remove the stores this page wrote
 import shutil
 
-for path in ['nearest.zarr', 'mean.zarr']:
+for path in ['nearest.zarr', 'mode.zarr', 'mean.zarr']:
     shutil.rmtree(path, ignore_errors=True)
 ```
