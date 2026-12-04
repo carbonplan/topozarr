@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.4.2
 
 ### Added
 
@@ -10,6 +10,10 @@
   every level matches a full build. Both need `mode="a"`, and the request is
   checked against the store (dims, dtype, fill, packing, coordinates) before
   anything is written. `levels` cannot be combined with either.
+
+### Changed
+
+- Requires `topozarr-core==0.4.2`.
 
 ## 0.4.1
 
