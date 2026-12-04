@@ -1,5 +1,16 @@
 # Release notes
 
+## Unreleased
+
+### Added
+
+- `Pyramid.write` takes `append_dim` and `region` to add or replace steps along
+  a non-spatial dimension (for example time) without rebuilding the store.
+  Only the new steps are computed, on the store's own chunks and shards, and
+  every level matches a full build. Both need `mode="a"`, and the request is
+  checked against the store (dims, dtype, fill, packing, coordinates) before
+  anything is written. `levels` cannot be combined with either.
+
 ## 0.4.1
 
 ### Added

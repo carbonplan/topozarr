@@ -124,6 +124,28 @@ Open the store in [zarr-layer](https://zarr-layer.demo.carbonplan.org/) to view 
     pyramid.write(store, mode="w")
     ```
 
+## Appending and replacing time steps
+
+A store that grows over time, such as a daily climate archive, doesn't need a full rebuild for each update. Plan a pyramid from only the new time steps and pass `append_dim`. Every level grows along that dimension, and only the new steps are computed. To overwrite steps already in the store, such as when final data replaces preliminary data, pass `region` instead:
+
+```python exec="on" source="above" session="usage"
+kw = dict(levels=3, x_dim="lon", y_dim="lat")
+create_pyramid(ds.isel(time=slice(None, -8)), **kw).write("series.zarr")
+
+# append the last 8 time steps
+create_pyramid(ds.isel(time=slice(-8, None)), **kw).write(
+    "series.zarr", mode="a", append_dim="time"
+)
+
+# rewrite the final time step in place
+n = ds.sizes["time"]
+create_pyramid(ds.isel(time=slice(-1, None)), **kw).write(
+    "series.zarr", mode="a", region={"time": slice(n - 1, n)}
+)
+```
+
+Both need `mode="a"`. The store must hold every level, and its arrays must match the new pyramid in everything except their length along the dimension. The store keeps its own chunks and shards. Before writing, `region` checks that the stored coordinate values match the source, and `append_dim` checks that the new values all come after the stored ones. Coarse levels often have shards that span many time steps, so each append also rewrites the shards it touches. On a plain Zarr store, a write that fails partway leaves the levels out of step, and the checks above then refuse a retry; rebuild the store with `mode="w"` to recover. With Icechunk, commit only after `write` returns.
+
 ## Single-resolution stores
 
 Small datasets often don't need a pyramid. `zarr-layer` can render a single-resolution store as long as its chunks are sized for the web. `attach_geozarr_metadata` adds the GeoZarr attributes, and `recommend_encoding` returns the same chunking that `create_pyramid` uses for each level:
@@ -162,6 +184,6 @@ Next, see [Tuning](tuning.md) for level counts and chunk sizes, or the [examples
 # hidden: remove the stores this page wrote
 import shutil
 
-for path in ["pyramid.zarr", "flat.zarr"]:
+for path in ["pyramid.zarr", "series.zarr", "flat.zarr"]:
     shutil.rmtree(path, ignore_errors=True)
 ```

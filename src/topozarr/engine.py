@@ -79,22 +79,42 @@ class RegionTimer:
         }
 
 
+def _grid(region_shape: tuple[int, ...], box: Region) -> list[range]:
+    """Per-axis starts of the ``region_shape`` grid cells that intersect ``box``."""
+    return [range(b.start - b.start % r, b.stop, r) for r, b in zip(region_shape, box)]
+
+
+def grid_regions(region_shape: tuple[int, ...], box: Region) -> Iterator[Region]:
+    """Cells of the absolute ``region_shape`` grid that intersect ``box``,
+    clipped to it."""
+    for starts in product(*_grid(region_shape, box)):
+        yield tuple(
+            slice(max(a, b.start), min(a + r, b.stop))
+            for a, r, b in zip(starts, region_shape, box)
+        )
+
+
+def count_regions(region_shape: tuple[int, ...], box: Region) -> int:
+    return math.prod(len(g) for g in _grid(region_shape, box))
+
+
 def shard_aligned_regions(
-    arr: zarr.Array, region_shape: tuple[int, ...] | None = None
+    arr: zarr.Array,
+    region_shape: tuple[int, ...] | None = None,
+    box: Region | None = None,
 ) -> Iterator[Region]:
     """Iterate output regions aligned to the array's shard (or chunk) grid.
 
     ``region_shape`` overrides the grid; it must be a per-axis multiple of
-    the shard size so writes never straddle partial shards.
+    the shard size so writes never straddle partial shards. ``box`` limits
+    iteration to part of the array; regions stay on the absolute grid, so
+    clipped edge regions still own their shards.
     """
     if region_shape is None:
         region_shape = arr.shards or arr.chunks
-    counts = [math.ceil(n / r) for n, r in zip(arr.shape, region_shape)]
-    for idx in product(*(range(c) for c in counts)):
-        yield tuple(
-            slice(i * r, min((i + 1) * r, n))
-            for i, r, n in zip(idx, region_shape, arr.shape)
-        )
+    if box is None:
+        box = tuple(slice(0, n) for n in arr.shape)
+    return grid_regions(region_shape, box)
 
 
 def _is_all_fill(block: np.ndarray, fill_value: Any) -> bool:
@@ -112,12 +132,14 @@ def _write_regions(
     executor: ThreadPoolExecutor,
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
+    box: Region | None = None,
+    skip_fill: bool = True,
 ) -> list[Future[None]]:
-    """Submit a write of every region of ``dst`` via ``get_block``.
+    """Submit a write of every region of ``dst`` (within ``box``) via ``get_block``.
 
-    Returns the pending futures for the caller to drain. Regions whose block
-    is entirely ``dst.fill_value`` are not written. Besides saving the encode
-    + upload, this avoids zarr's delete-on-empty-chunk behavior, which issues
+    Returns the pending futures for the caller to drain. With ``skip_fill``,
+    regions whose block is entirely ``dst.fill_value`` are not written.
+    Besides saving the encode + upload, this avoids zarr's delete-on-empty-chunk behavior, which issues
     a store delete per all-fill shard even on a fresh array.
     """
     fill_value = dst.fill_value
@@ -126,7 +148,7 @@ def _write_regions(
         t0 = perf_counter()
         block = get_block(region)
         t1 = perf_counter()
-        skipped = _is_all_fill(block, fill_value)
+        skipped = skip_fill and _is_all_fill(block, fill_value)
         if not skipped:
             dst[region] = block
         if timer is not None:
@@ -138,7 +160,9 @@ def _write_regions(
         if on_region is not None:
             on_region()
 
-    return [executor.submit(one, region) for region in shard_aligned_regions(dst)]
+    return [
+        executor.submit(one, region) for region in shard_aligned_regions(dst, box=box)
+    ]
 
 
 def copy_region_shape(
@@ -163,14 +187,6 @@ def copy_region_shape(
     return region
 
 
-def _sub_regions(region: Region, grid: tuple[int, ...]) -> Iterator[Region]:
-    """Split a grid-aligned ``region`` into its ``grid``-sized cells."""
-    for starts in product(*(range(s.start, s.stop, g) for s, g in zip(region, grid))):
-        yield tuple(
-            slice(a, min(a + g, s.stop)) for a, g, s in zip(starts, grid, region)
-        )
-
-
 def write_tiles(
     values: Any,
     dsts: list[zarr.Array],
@@ -183,6 +199,8 @@ def write_tiles(
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
     pack: Callable[[np.ndarray], np.ndarray] | None = None,
+    box: Region | None = None,
+    skip_fill: bool = True,
 ) -> list[Future[None]]:
     """Write ``dsts[0]`` from ``values`` and each ``dsts[j]`` by reducing the
     tile written to ``dsts[j-1]`` by ``strides[j]``, one source read per tile.
@@ -190,11 +208,19 @@ def write_tiles(
     ``tile_shape`` must cover whole shards of every ``dsts[j]`` once scaled
     by the cumulative stride, so no two tiles touch the same shard. Output
     matches level-by-level ``downsample_level`` (same kernel, same inputs).
+    ``box`` places ``values`` inside ``dsts[0]`` (default: all of it); only
+    axes with stride 1 may be offset.
     """
+    if box is None:
+        box = tuple(slice(0, n) for n in values.shape)
 
     def one(region: Region) -> None:
         t0 = perf_counter()
-        block = values[region]
+        block = values[
+            tuple(
+                slice(r.start - b.start, r.stop - b.start) for r, b in zip(region, box)
+            )
+        ]
         if not isinstance(values, np.ndarray):
             block = np.ascontiguousarray(block)
         if pack is not None:
@@ -219,13 +245,13 @@ def write_tiles(
             # write shard by shard so all-fill shards are skipped, as in
             # _write_regions
             grid = dst.shards or dst.chunks
-            for sub in _sub_regions(region, grid):
+            for sub in grid_regions(grid, region):
                 local = tuple(
                     slice(a.start - r.start, a.stop - r.start)
                     for a, r in zip(sub, region)
                 )
                 part = block[local]
-                if not _is_all_fill(part, dst.fill_value):
+                if not (skip_fill and _is_all_fill(part, dst.fill_value)):
                     dst[sub] = part
             write_s += perf_counter() - t0
         if timer is not None:
@@ -235,7 +261,7 @@ def write_tiles(
 
     return [
         executor.submit(one, region)
-        for region in shard_aligned_regions(dsts[0], tile_shape)
+        for region in shard_aligned_regions(dsts[0], tile_shape, box)
     ]
 
 
@@ -249,12 +275,16 @@ def downsample_level(
     fill_value: float | int | None = None,
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
+    box: Region | None = None,
+    skip_fill: bool = True,
 ) -> list[Future[None]]:
     """Block-reduce ``src`` into ``dst`` by integer ``stride`` per axis.
 
     Streams shard-sized output regions through ``topozarr_core.block_reduce``
     with reads/writes via zarr-python. Matches
-    ``xarray.coarsen(boundary="trim")`` shape and skipna semantics.
+    ``xarray.coarsen(boundary="trim")`` shape and skipna semantics. ``box``
+    limits the written part of ``dst``; offset it only on stride-1 axes, so
+    src and dst share those coordinates.
     """
     if len(stride) != src.ndim or src.ndim != dst.ndim:
         raise ValueError(
@@ -273,4 +303,12 @@ def downsample_level(
             timer.add(reduce_s=perf_counter() - t0)
         return out
 
-    return _write_regions(dst, get_block, executor, on_region=on_region, timer=timer)
+    return _write_regions(
+        dst,
+        get_block,
+        executor,
+        on_region=on_region,
+        timer=timer,
+        box=box,
+        skip_fill=skip_fill,
+    )
