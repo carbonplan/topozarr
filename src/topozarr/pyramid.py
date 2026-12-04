@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import numbers
 import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any, Literal, cast
 
@@ -21,8 +22,10 @@ from .chunking import source_chunks
 from .engine import (
     DEFAULT_MAX_REGION_BYTES,
     REGION_MEM_FACTOR,
+    Region,
     RegionTimer,
     copy_region_shape,
+    count_regions,
     default_max_workers,
     downsample_level,
     write_tiles,
@@ -143,6 +146,15 @@ class Packing:
         return out
 
 
+@dataclass(frozen=True)
+class _Partial:
+    """Where an append/region write lands along one non-spatial dim."""
+
+    dim: str
+    start: int
+    append: bool
+
+
 @dataclass
 class Pyramid:
     """A write plan for a multiscale Zarr pyramid, returned by
@@ -171,6 +183,10 @@ class Pyramid:
     factors: list[int] = field(default_factory=list)
     fill_values: dict[str, float | int | None] = field(default_factory=dict)
     packing: dict[str, Packing] = field(default_factory=dict)
+    # set only on the internal plan of an append/region write
+    _partial: _Partial | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # method is a plain field, so a plan can be edited after create_pyramid
@@ -191,12 +207,25 @@ class Pyramid:
         Mirrors ``_is_coarsened`` on the datatree path -- a variable over one
         spatial dim (e.g. a per-column profile) is coarsened along that dim.
         Variables over neither pass through from the level template unchanged.
+        An append/region write skips variables without its dim.
         """
+        p = self._partial
         return [
             str(name)
             for name, da in self.source.data_vars.items()
             if {self.x_dim, self.y_dim} & set(da.dims)
+            and (p is None or p.dim in da.dims)
         ]
+
+    def _box(self, lvl: int, name: str) -> Region:
+        """Part of a level array this plan writes: all of it, or the
+        append/region range along the partial dim."""
+        da = self.level_templates[lvl][name]
+        start = {self._partial.dim: self._partial.start} if self._partial else {}
+        return tuple(
+            slice(start.get(d, 0), start.get(d, 0) + n)
+            for d, n in zip(da.dims, da.shape)
+        )
 
     def _region_shape(
         self, lvl: int, name: str, max_region_bytes: int
@@ -231,9 +260,9 @@ class Pyramid:
         return nbytes
 
     def _region_count(self, lvl: int, name: str, max_region_bytes: int) -> int:
-        template_da = self.level_templates[lvl][name]
-        region = self._region_shape(lvl, name, max_region_bytes)
-        return math.prod(math.ceil(n / r) for n, r in zip(template_da.shape, region))
+        return count_regions(
+            self._region_shape(lvl, name, max_region_bytes), self._box(lvl, name)
+        )
 
     def _read_itemsize(self, name: str) -> int:
         """Peak bytes per element of a level-0 tile: a packed variable is
@@ -244,7 +273,7 @@ class Pyramid:
     def _tile_shape(self, name: str, k: int, max_region_bytes: int) -> tuple[int, ...]:
         """Level-0 tile covering whole shards of levels 0..k for one variable."""
         da0 = self.level_templates[0][name]
-        tile = []
+        tile, grid = [], []
         for d, (dim, n) in enumerate(zip(da0.dims, da0.shape)):
             t = 1
             for j in range(k + 1):
@@ -252,13 +281,28 @@ class Pyramid:
                 f = self.factors[j] if dim in (self.x_dim, self.y_dim) else 1
                 t = math.lcm(t, (enc.get("shards") or enc["chunks"])[d] * f)
             tile.append(min(t, n))
-        return copy_region_shape(
+            grid.append(t)
+        out = copy_region_shape(
             tuple(tile),
             da0.shape,
             self._read_itemsize(name),
             source_chunks(self.source[name]),
             max_region_bytes,
         )
+        if self._partial is None:
+            return out
+        # a partial write starts mid-array: clamping to the source length would
+        # leave tiles off the shard grid, so two tiles could share a shard
+        return tuple(
+            math.ceil(o / g) * g if dim == self._partial.dim else o
+            for o, g, dim in zip(out, grid, da0.dims)
+        )
+
+    def _tile_bytes(self, name: str, tile: tuple[int, ...]) -> int:
+        """Peak bytes of one level-0 tile, clipped to the written box."""
+        return math.prod(
+            min(t, b.stop - b.start) for t, b in zip(tile, self._box(0, name))
+        ) * self._read_itemsize(name)
 
     def _tile_plan(
         self,
@@ -282,16 +326,10 @@ class Pyramid:
             tiles = {
                 n: self._tile_shape(n, k, max_region_bytes) for n in coarsened_vars
             }
-            nbytes = {
-                n: math.prod(t) * self._read_itemsize(n) for n, t in tiles.items()
-            }
+            nbytes = {n: self._tile_bytes(n, t) for n, t in tiles.items()}
             workers = max_workers or default_max_workers(max(nbytes.values()))
             count = sum(
-                math.prod(
-                    math.ceil(s / t)
-                    for s, t in zip(self.level_templates[0][n].shape, tile)
-                )
-                for n, tile in tiles.items()
+                count_regions(tile, self._box(0, n)) for n, tile in tiles.items()
             )
             if max(nbytes.values()) <= max_region_bytes and count >= workers:
                 return k, tiles
@@ -366,15 +404,11 @@ class Pyramid:
                 if lvl == tile_k:
                     shapes = tiles
                     counts = [
-                        math.prod(
-                            math.ceil(n / t)
-                            for n, t in zip(self.level_templates[0][name].shape, tile)
-                        )
+                        count_regions(tile, self._box(0, name))
                         for name, tile in tiles.items()
                     ]
                     region_bytes = max(
-                        math.prod(tile) * self._read_itemsize(name)
-                        for name, tile in tiles.items()
+                        self._tile_bytes(name, tile) for name, tile in tiles.items()
                     )
                 else:
                     shapes = {
@@ -409,6 +443,8 @@ class Pyramid:
         max_region_bytes: int = DEFAULT_MAX_REGION_BYTES,
         progress: bool = False,
         stats: bool = False,
+        append_dim: str | None = None,
+        region: dict[str, slice] | None = None,
     ) -> dict[str, Any] | None:
         """Compute and write pyramid levels to a Zarr store.
 
@@ -450,6 +486,19 @@ class Pyramid:
                 read/reduce/write seconds (summed across threads). The tile
                 pass is reported as one entry under level k, its
                 ``region_shapes`` being the level-0 tile shapes.
+            append_dim: Append this pyramid's source to an existing store
+                along a non-spatial dim (e.g. new time steps). Every level
+                grows along the dim; only the new slices are computed. Needs
+                ``mode="a"``, all levels in the store, and arrays matching
+                this pyramid apart from their length along the dim. The
+                store's chunks and shards are kept.
+            region: ``{dim: slice(a, b)}`` to overwrite slices ``a:b`` of a
+                non-spatial dim on every level, with ``b - a`` equal to the
+                source length. Same requirements as ``append_dim``, and the
+                stored coordinate over ``a:b`` must equal the source's. On a
+                store without transactions, a failed append/region write
+                leaves the levels out of step: use an Icechunk session and
+                commit only on success.
         Examples:
             Write all levels to a local store:
 
@@ -461,6 +510,15 @@ class Pyramid:
 
             ```python
             pyramid.write("pyramid.zarr", mode="a", levels=[1, 2])
+            ```
+
+            Append new time steps, or replace the last one:
+
+            ```python
+            create_pyramid(new_days, levels=4).write(store, mode="a", append_dim="time")
+            create_pyramid(last_day, levels=4).write(
+                store, mode="a", region={"time": slice(99, 100)}
+            )
             ```
         """
         # re-checked here, not just in __post_init__: method is a plain field,
@@ -480,6 +538,16 @@ class Pyramid:
                     f"cannot coarsen (supported, native byte order: "
                     f"{', '.join(DTYPES)}). Cast it first, or use as_datatree."
                 )
+        if append_dim is not None or region is not None:
+            plan = self._partial_plan(store, mode, levels, append_dim, region)
+            return plan.write(
+                store,
+                mode="a",
+                max_workers=max_workers,
+                max_region_bytes=max_region_bytes,
+                progress=progress,
+                stats=stats,
+            )
 
         if mode == "w" and set(write_levels) != set(self.level_templates):
             # mode="w" truncates the store, so a partial write over existing
@@ -565,19 +633,40 @@ class Pyramid:
                 template = self.level_templates[lvl]
                 # coords + non-spatial vars + level attrs via xarray
                 side = template.drop_vars(coarsened_vars, errors="ignore")
-                level_enc = self.encoding.get(f"/{lvl}", {})
-                side.to_zarr(
-                    store,
-                    group=str(lvl),
-                    mode="a",
-                    zarr_format=3,
-                    consolidated=False,
-                    encoding={
-                        name: enc
-                        for name, enc in level_enc.items()
-                        if name in side.variables
-                    },
-                )
+                p = self._partial
+                if p is None:
+                    level_enc = self.encoding.get(f"/{lvl}", {})
+                    side.to_zarr(
+                        store,
+                        group=str(lvl),
+                        mode="a",
+                        zarr_format=3,
+                        consolidated=False,
+                        encoding={
+                            name: enc
+                            for name, enc in level_enc.items()
+                            if name in side.variables
+                        },
+                    )
+                else:
+                    # vars without the dim stay as stored; xarray keeps the
+                    # store's encoding (and refuses a new one) for the rest.
+                    # Runs before the level's arrays grow, so xarray sees
+                    # consistent dim lengths.
+                    side = side.drop_vars(
+                        [v for v in side.variables if p.dim not in side[v].dims]
+                    )
+                    stop = p.start + template.sizes[p.dim]
+                    if side.variables:
+                        side.to_zarr(
+                            store,
+                            group=str(lvl),
+                            mode="a",
+                            zarr_format=3,
+                            consolidated=False,
+                            append_dim=p.dim if p.append else None,
+                            region=None if p.append else {p.dim: slice(p.start, stop)},
+                        )
                 root[str(lvl)].attrs.update(level_group_attrs(self.attrs, lvl))
                 if not coarsened_vars:
                     continue
@@ -585,7 +674,7 @@ class Pyramid:
 
                 if lvl <= tile_k:
                     for name in coarsened_vars:
-                        tile_dsts[name].append(self._create_dst(level_group, lvl, name))
+                        tile_dsts[name].append(self._dst(level_group, lvl, name))
                     if lvl < tile_k:
                         continue
 
@@ -607,6 +696,8 @@ class Pyramid:
                                 on_region=on_region,
                                 timer=timer,
                                 pack=self.packing.get(name),
+                                box=self._box(0, name),
+                                skip_fill=self._skip_fill,
                             )
                             if lvl == tile_k
                             else self._write_var(
@@ -652,14 +743,149 @@ class Pyramid:
         """Block-reduce level ``lvl - 1`` of ``name`` into level ``lvl``."""
         return downsample_level(
             cast(zarr.Array, root[f"{lvl - 1}/{name}"]),
-            self._create_dst(level_group, lvl, name),
+            self._dst(level_group, lvl, name),
             stride=self._stride(lvl, name),
             method=self.method,
             fill_value=_to_python(self.fill_values.get(name)),
             executor=executor,
             on_region=on_region,
             timer=timer,
+            box=self._box(lvl, name),
+            skip_fill=self._skip_fill,
         )
+
+    @property
+    def _skip_fill(self) -> bool:
+        # a region rewrite must overwrite old values even with all-fill blocks
+        return self._partial is None or self._partial.append
+
+    def _dst(self, level_group: zarr.Group, lvl: int, name: str) -> zarr.Array:
+        """The array to write: created fresh, or the stored one for an
+        append/region write, grown along the dim when appending."""
+        if self._partial is None:
+            return self._create_dst(level_group, lvl, name)
+        arr = cast(zarr.Array, level_group[name])
+        if self._partial.append:
+            box = self._box(lvl, name)
+            arr.resize(tuple(max(n, b.stop) for n, b in zip(arr.shape, box)))
+        return arr
+
+    def _partial_plan(
+        self,
+        store: Any,
+        mode: str,
+        levels: list[int] | None,
+        append_dim: str | None,
+        region: dict[str, slice] | None,
+    ) -> Pyramid:
+        """Check an append/region write against the store, before writing
+        anything, and return the plan that does it: this one, on the store's
+        chunks and shards, offset along the dim."""
+        if append_dim is not None and region is not None:
+            raise ValueError("pass append_dim or region, not both")
+        if mode != "a":
+            raise ValueError(f"append_dim/region need mode='a', got mode={mode!r}")
+        if levels is not None:
+            raise ValueError("append_dim/region write every level; drop 'levels'")
+        sel: slice | None = None
+        if region is not None:
+            if len(region) != 1:
+                raise ValueError(f"region must name one dim, got {list(region)}")
+            ((dim, sel),) = region.items()
+        else:
+            dim = cast(str, append_dim)
+        if dim in (self.x_dim, self.y_dim) or dim not in self.source.dims:
+            raise ValueError(
+                f"{dim!r} must be a non-spatial dim of the source "
+                f"(dims {list(self.source.dims)})"
+            )
+        n = self.source.sizes[dim]
+        if sel is not None and not (
+            isinstance(sel, slice)
+            and sel.step in (None, 1)
+            and isinstance(sel.start, numbers.Integral)
+            and isinstance(sel.stop, numbers.Integral)
+            and 0 <= sel.start
+            and sel.stop - sel.start == n
+        ):
+            raise ValueError(
+                f"region[{dim!r}] must be slice(a, a + {n}), the source length; "
+                f"got {sel!r}"
+            )
+        if sel is not None:
+            sel = slice(int(sel.start), int(sel.stop))
+        names = [v for v in self._coarsened_vars() if dim in self.source[v].dims]
+        if not names:
+            raise ValueError(f"no spatial variable has dim {dim!r}")
+
+        root = zarr.open_group(store, mode="r", zarr_format=3)
+        encoding = {k: dict(v) for k, v in self.encoding.items()}
+        lengths = set()
+        keys = ("scale_factor", "add_offset")
+        for lvl, template in self.level_templates.items():
+            for name in names:
+                path = f"{lvl}/{name}"
+                if path not in root:
+                    raise ValueError(f"store has no array {path!r}")
+                arr = cast(zarr.Array, root[path])
+                da = template[name]
+                axis = da.dims.index(dim)
+                got = {
+                    # v3-only field; the group was opened with zarr_format=3
+                    "dims": tuple(getattr(arr.metadata, "dimension_names", None) or ()),
+                    "dtype": arr.dtype,
+                    "shape": arr.shape[:axis] + arr.shape[axis + 1 :],
+                    **{k: arr.attrs.get(k) for k in keys},
+                }
+                want = {
+                    "dims": tuple(str(d) for d in da.dims),
+                    "dtype": da.dtype,
+                    "shape": da.shape[:axis] + da.shape[axis + 1 :],
+                    **{k: _to_python(da.attrs.get(k)) for k in keys},
+                }
+                bad = {k: (got[k], want[k]) for k in want if got[k] != want[k]}
+                fill = _to_python(self.fill_values.get(name))
+                if fill is not None and not np.array_equal(
+                    arr.fill_value, fill, equal_nan=True
+                ):
+                    bad["fill_value"] = (arr.fill_value, fill)
+                if bad:
+                    detail = "; ".join(
+                        f"{k}: store {g!r}, pyramid {w!r}" for k, (g, w) in bad.items()
+                    )
+                    raise ValueError(f"store array {path!r} does not match ({detail})")
+                lengths.add(arr.shape[axis])
+                encoding[f"/{lvl}"][name] = {
+                    **encoding[f"/{lvl}"][name],
+                    "chunks": arr.chunks,
+                    "shards": arr.shards,
+                }
+        if len(lengths) != 1:
+            raise ValueError(f"store levels disagree on the length of {dim!r}")
+        (length,) = lengths
+        if sel is not None and sel.stop > length:
+            raise ValueError(f"region {dim}={sel} is past the stored length {length}")
+
+        if dim in self.source.coords:
+            stored = xr.open_zarr(
+                store, group="0", consolidated=False, zarr_format=3, chunks=None
+            )
+            if dim not in stored.coords:
+                raise ValueError(f"store level 0 has no {dim!r} coordinate")
+            new = self.source[dim].values
+            old = stored[dim].values
+            if sel is not None and not np.array_equal(old[sel], new):
+                raise ValueError(f"stored {dim!r} over {sel} differs from the source's")
+            # an older step appended at the end leaves the index unsorted
+            if sel is None and new.size and old.size and new.min() <= old.max():
+                raise ValueError(
+                    f"source {dim!r} values overlap or precede the store's; "
+                    "append only later steps, use region= to rewrite stored ones"
+                )
+
+        plan = replace(self, encoding=encoding)
+        plan._partial = _Partial(dim, length if sel is None else sel.start, sel is None)
+        return plan
 
     def _stride(self, lvl: int, name: str) -> tuple[int, ...]:
         """Per-axis stride coarsening ``lvl-1`` into ``lvl`` for one variable."""
