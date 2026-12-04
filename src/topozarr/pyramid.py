@@ -664,11 +664,8 @@ class Pyramid:
                             mode="a",
                             zarr_format=3,
                             consolidated=False,
-                            **(
-                                {"append_dim": p.dim}
-                                if p.append
-                                else {"region": {p.dim: slice(p.start, stop)}}
-                            ),
+                            append_dim=p.dim if p.append else None,
+                            region=None if p.append else {p.dim: slice(p.start, stop)},
                         )
                 root[str(lvl)].attrs.update(level_group_attrs(self.attrs, lvl))
                 if not coarsened_vars:
@@ -834,7 +831,8 @@ class Pyramid:
                 da = template[name]
                 axis = da.dims.index(dim)
                 got = {
-                    "dims": tuple(arr.metadata.dimension_names or ()),
+                    # v3-only field; the group was opened with zarr_format=3
+                    "dims": tuple(getattr(arr.metadata, "dimension_names", None) or ()),
                     "dtype": arr.dtype,
                     "shape": arr.shape[:axis] + arr.shape[axis + 1 :],
                     **{k: arr.attrs.get(k) for k in keys},
