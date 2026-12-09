@@ -317,41 +317,25 @@ class Pyramid:
 
         k is the largest level such that levels 0..k are all being written,
         each tile fits ``max_region_bytes``, and there are at least as many
-        tiles as workers. If those tiles leave most workers idle in the last
-        round (36 tiles on 32 workers) and k-1 does not, while level k is small
-        enough to build in RAM above a k-1 pass, k-1 is used instead: nothing
-        is read back from the store either way. Returns -1 when level 0 is not
-        written.
+        tiles as workers. Returns -1 when level 0 is not written.
         """
         if not coarsened_vars or 0 not in write_levels:
             return -1, {}
         top = 0
         while top + 1 in write_levels:
             top += 1
-
-        def plan(k: int) -> tuple[dict[str, tuple[int, ...]], bool, float]:
+        for k in range(top, 0, -1):
             tiles = {
                 n: self._tile_shape(n, k, max_region_bytes) for n in coarsened_vars
             }
-            nbytes = max(self._tile_bytes(n, t) for n, t in tiles.items())
-            workers = max_workers or default_max_workers(nbytes)
+            nbytes = {n: self._tile_bytes(n, t) for n, t in tiles.items()}
+            workers = max_workers or default_max_workers(max(nbytes.values()))
             count = sum(
                 count_regions(tile, self._box(0, n)) for n, tile in tiles.items()
             )
-            busy = count / (math.ceil(count / workers) * workers)
-            return tiles, nbytes <= max_region_bytes and count >= workers, busy
-
-        for k in range(top, 0, -1):
-            tiles, ok, busy = plan(k)
-            if not ok:
-                continue
-            if busy < 0.75:
-                below, _, busy_below = plan(k - 1)
-                ram = self._ram_level(k - 1, below, write_levels, max_region_bytes)
-                if busy_below >= 0.75 and ram == k:
-                    return k - 1, below
-            return k, tiles
-        return 0, plan(0)[0]
+            if max(nbytes.values()) <= max_region_bytes and count >= workers:
+                return k, tiles
+        return 0, {n: self._tile_shape(n, 0, max_region_bytes) for n in coarsened_vars}
 
     def _ram_level(
         self,
@@ -424,8 +408,8 @@ class Pyramid:
             (the tile pass at ``k``, which also writes levels below it, and
             every level above ``k``) add ``workers``, ``region_shapes``,
             ``regions`` and ``est_peak_bytes``, roughly
-            ``workers * 5 * region_bytes``. ``k`` is -1 when level 0 is
-            not written. ``ram_level`` is the first level above ``k`` built
+            ``workers * 5 * region_bytes`` plus the in-memory level. ``k`` is
+            -1 when level 0 is not written. ``ram_level`` is the first level above ``k`` built
             in memory (the tile pass reduces into it, and every coarser level
             is reduced from it, so none is read back from the store), or None.
         """
@@ -437,6 +421,15 @@ class Pyramid:
             write_levels, coarsened_vars, max_region_bytes, max_workers
         )
         ram_level = self._ram_level(tile_k, tiles, write_levels, max_region_bytes)
+        ram_bytes = (
+            0
+            if ram_level is None
+            else sum(
+                math.prod(b.stop - b.start for b in self._box(ram_level, n))
+                * self.level_templates[ram_level][n].dtype.itemsize
+                for n in tiles
+            )
+        )
         out: dict[str, Any] = {}
         for lvl in write_levels:
             arrays = {}
@@ -482,7 +475,8 @@ class Pyramid:
                     workers=workers,
                     region_shapes=shapes,
                     regions=sum(counts),
-                    est_peak_bytes=workers * REGION_MEM_FACTOR * region_bytes,
+                    est_peak_bytes=workers * REGION_MEM_FACTOR * region_bytes
+                    + ram_bytes,
                 )
             out[str(lvl)] = entry
         return {"tile_k": tile_k, "ram_level": ram_level, "levels": out}
@@ -715,11 +709,14 @@ class Pyramid:
                         if lvl == tile_k:
                             if ram_level is not None:
                                 m_dst = dsts[ram_level][name]
-                                ram[name] = np.empty(
+                                # filled, so a tile that never reaches ram
+                                # leaves fill there, not stale memory
+                                ram[name] = np.full(
                                     [
                                         b.stop - b.start
                                         for b in self._box(ram_level, name)
                                     ],
+                                    m_dst.fill_value,
                                     dtype=m_dst.dtype,
                                 )
                             futures += write_tiles(
@@ -744,6 +741,7 @@ class Pyramid:
                                 ram_box=self._box(ram_level or 0, name),
                             )
                         elif ram_level is not None and lvl >= ram_level:
+                            box = self._box(lvl, name)
                             if lvl > ram_level:
                                 reduced = reduce_region(
                                     ram[name],
@@ -754,12 +752,12 @@ class Pyramid:
                                     fill,
                                 )
                                 assert reduced is not None
-                                ram[name] = reduced[0]
+                                ram[name], box = reduced
                             futures += write_block(
                                 ram[name],
                                 dst,
                                 ex,
-                                box=self._box(lvl, name),
+                                box=box,
                                 on_region=on_region,
                                 timer=timer,
                                 skip_fill=self._skip_fill,
