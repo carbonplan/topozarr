@@ -28,6 +28,8 @@ from .engine import (
     count_regions,
     default_max_workers,
     downsample_level,
+    reduce_region,
+    write_block,
     write_tiles,
 )
 from .metadata import level_group_attrs, strip_geozarr_attrs
@@ -315,25 +317,74 @@ class Pyramid:
 
         k is the largest level such that levels 0..k are all being written,
         each tile fits ``max_region_bytes``, and there are at least as many
-        tiles as workers. Returns -1 when level 0 is not written.
+        tiles as workers. If those tiles leave most workers idle in the last
+        round (36 tiles on 32 workers) and k-1 does not, while level k is small
+        enough to build in RAM above a k-1 pass, k-1 is used instead: nothing
+        is read back from the store either way. Returns -1 when level 0 is not
+        written.
         """
         if not coarsened_vars or 0 not in write_levels:
             return -1, {}
         top = 0
         while top + 1 in write_levels:
             top += 1
-        for k in range(top, 0, -1):
+
+        def plan(k: int) -> tuple[dict[str, tuple[int, ...]], bool, float]:
             tiles = {
                 n: self._tile_shape(n, k, max_region_bytes) for n in coarsened_vars
             }
-            nbytes = {n: self._tile_bytes(n, t) for n, t in tiles.items()}
-            workers = max_workers or default_max_workers(max(nbytes.values()))
+            nbytes = max(self._tile_bytes(n, t) for n, t in tiles.items())
+            workers = max_workers or default_max_workers(nbytes)
             count = sum(
                 count_regions(tile, self._box(0, n)) for n, tile in tiles.items()
             )
-            if max(nbytes.values()) <= max_region_bytes and count >= workers:
-                return k, tiles
-        return 0, {n: self._tile_shape(n, 0, max_region_bytes) for n in coarsened_vars}
+            busy = count / (math.ceil(count / workers) * workers)
+            return tiles, nbytes <= max_region_bytes and count >= workers, busy
+
+        for k in range(top, 0, -1):
+            tiles, ok, busy = plan(k)
+            if not ok:
+                continue
+            if busy < 0.75:
+                below, _, busy_below = plan(k - 1)
+                ram = self._ram_level(k - 1, below, write_levels, max_region_bytes)
+                if busy_below >= 0.75 and ram == k:
+                    return k - 1, below
+            return k, tiles
+        return 0, plan(0)[0]
+
+    def _ram_level(
+        self,
+        tile_k: int,
+        tiles: dict[str, tuple[int, ...]],
+        write_levels: list[int],
+        max_region_bytes: int,
+    ) -> int | None:
+        """First level above ``tile_k`` whose arrays fit twice
+        ``max_region_bytes`` and that every tile reduces into without its
+        windows crossing a tile edge; None when no such level exists or a
+        level above ``tile_k`` is not being written."""
+        if tile_k < 0 or not set(range(tile_k + 1, self.levels)) <= set(write_levels):
+            return None
+        for m in range(tile_k + 1, self.levels):
+            nbytes = sum(
+                math.prod(b.stop - b.start for b in self._box(m, n))
+                * self.level_templates[m][n].dtype.itemsize
+                for n in tiles
+            )
+            aligned = all(
+                t % math.prod(f) == 0 or t >= b.stop - b.start
+                for n, tile in tiles.items()
+                for t, f, b in zip(
+                    tile,
+                    zip(*(self._stride(j, n) for j in range(1, m + 1))),
+                    self._box(0, n),
+                )
+            )
+            # one level held next to the workers' tiles, not per worker
+            if nbytes <= 2 * max_region_bytes and aligned:
+                return m
+        return None
 
     def _write_levels(self, levels: list[int] | None) -> list[int]:
         """Validated, sorted levels to write; all levels when ``None``."""
@@ -374,7 +425,9 @@ class Pyramid:
             every level above ``k``) add ``workers``, ``region_shapes``,
             ``regions`` and ``est_peak_bytes``, roughly
             ``workers * 5 * region_bytes``. ``k`` is -1 when level 0 is
-            not written.
+            not written. ``ram_level`` is the first level above ``k`` built
+            in memory (the tile pass reduces into it, and every coarser level
+            is reduced from it, so none is read back from the store), or None.
         """
         if max_workers is not None and max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
@@ -383,6 +436,7 @@ class Pyramid:
         tile_k, tiles = self._tile_plan(
             write_levels, coarsened_vars, max_region_bytes, max_workers
         )
+        ram_level = self._ram_level(tile_k, tiles, write_levels, max_region_bytes)
         out: dict[str, Any] = {}
         for lvl in write_levels:
             arrays = {}
@@ -431,7 +485,7 @@ class Pyramid:
                     est_peak_bytes=workers * REGION_MEM_FACTOR * region_bytes,
                 )
             out[str(lvl)] = entry
-        return {"tile_k": tile_k, "levels": out}
+        return {"tile_k": tile_k, "ram_level": ram_level, "levels": out}
 
     def write(
         self,
@@ -569,7 +623,8 @@ class Pyramid:
             max_region_bytes=max_region_bytes,
             max_workers=max_workers,
         )
-        tile_k = plan["tile_k"]
+        tile_k, ram_level = plan["tile_k"], plan["ram_level"]
+        ram: dict[str, np.ndarray] = {}
         passes = {
             int(lvl): entry
             for lvl, entry in plan["levels"].items()
@@ -658,6 +713,15 @@ class Pyramid:
                         fill = _to_python(self.fill_values.get(name))
                         dst = dsts[lvl][name]
                         if lvl == tile_k:
+                            if ram_level is not None:
+                                m_dst = dsts[ram_level][name]
+                                ram[name] = np.empty(
+                                    [
+                                        b.stop - b.start
+                                        for b in self._box(ram_level, name)
+                                    ],
+                                    dtype=m_dst.dtype,
+                                )
                             futures += write_tiles(
                                 self.source[name].variable,
                                 tile_dsts[name],
@@ -671,6 +735,33 @@ class Pyramid:
                                 timer=timer,
                                 pack=self.packing.get(name),
                                 box=self._box(0, name),
+                                skip_fill=self._skip_fill,
+                                ram=ram.get(name),
+                                ram_steps=[
+                                    (self._stride(j, name), dsts[j][name].shape)
+                                    for j in range(tile_k + 1, (ram_level or 0) + 1)
+                                ],
+                                ram_box=self._box(ram_level or 0, name),
+                            )
+                        elif ram_level is not None and lvl >= ram_level:
+                            if lvl > ram_level:
+                                reduced = reduce_region(
+                                    ram[name],
+                                    self._box(lvl - 1, name),
+                                    self._stride(lvl, name),
+                                    dst.shape,
+                                    self.method,
+                                    fill,
+                                )
+                                assert reduced is not None
+                                ram[name] = reduced[0]
+                            futures += write_block(
+                                ram[name],
+                                dst,
+                                ex,
+                                box=self._box(lvl, name),
+                                on_region=on_region,
+                                timer=timer,
                                 skip_fill=self._skip_fill,
                             )
                         else:

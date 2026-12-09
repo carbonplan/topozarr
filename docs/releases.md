@@ -9,6 +9,12 @@
   its next tile while the previous tile uploads, and level metadata is
   written for all levels at once, each group's attributes in one write
   rather than one per key.
+- The first level above the tile pass that fits twice `max_region_bytes` is
+  built in memory, and every coarser level is reduced from it, so none of those
+  levels is read back from the store. `Pyramid.summary()` reports it as `ram_level`.
+- The tile pass covers one level fewer when its tiles would leave most
+  workers idle in the last round (36 tiles on 32 workers) and the level it
+  gives up is small enough to build in memory instead.
 
 ## 0.4.2
 

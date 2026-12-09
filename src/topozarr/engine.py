@@ -6,7 +6,7 @@ import asyncio
 import math
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import product
 from time import perf_counter
@@ -367,6 +367,28 @@ def copy_region_shape(
     return region
 
 
+def reduce_region(
+    block: np.ndarray,
+    region: Region,
+    stride: tuple[int, ...],
+    shape: tuple[int, ...],
+    method: str,
+    fill_value: float | int | None,
+) -> tuple[np.ndarray, Region] | None:
+    """Reduce ``block`` (covering ``region``) by ``stride`` into a level of
+    ``shape``; None when nothing of it is left at that level."""
+    out = block_reduce(block, stride, method, fill_value)
+    # clamp: a trailing partial window yields kernel output that the trimmed
+    # level shape drops
+    region = tuple(
+        slice(s.start // f, min(s.start // f + o, n))
+        for s, f, o, n in zip(region, stride, out.shape, shape)
+    )
+    if any(r.start >= r.stop for r in region):
+        return None
+    return out[tuple(slice(0, r.stop - r.start) for r in region)], region
+
+
 def write_tiles(
     values: Any,
     dsts: list[zarr.Array],
@@ -381,6 +403,9 @@ def write_tiles(
     pack: Callable[[np.ndarray], np.ndarray] | None = None,
     box: Region | None = None,
     skip_fill: bool = True,
+    ram: np.ndarray | None = None,
+    ram_steps: Sequence[tuple[tuple[int, ...], tuple[int, ...]]] = (),
+    ram_box: Region | None = None,
 ) -> list[Future[None]]:
     """Write ``dsts[0]`` from ``values`` and each ``dsts[j]`` by reducing the
     tile written to ``dsts[j-1]`` by ``strides[j]``, one source read per tile.
@@ -389,7 +414,9 @@ def write_tiles(
     by the cumulative stride, so no two tiles touch the same shard. Output
     matches level-by-level ``downsample_level`` (same kernel, same inputs).
     ``box`` places ``values`` inside ``dsts[0]`` (default: all of it); only
-    axes with stride 1 may be offset.
+    axes with stride 1 may be offset. With ``ram``, each tile is reduced on
+    through ``ram_steps`` (stride, level shape) past the last dst and stored
+    in ``ram``, which holds the ``ram_box`` part of that level.
     """
     if box is None:
         box = tuple(slice(0, n) for n in values.shape)
@@ -412,17 +439,13 @@ def write_tiles(
             for j, dst in enumerate(dsts):
                 if j:
                     t0 = perf_counter()
-                    out = block_reduce(block, strides[j], method, fill_value)
-                    # clamp to dst: a trailing partial window yields kernel output
-                    # that the trimmed level shape drops
-                    region = tuple(
-                        slice(s.start // f, min(s.start // f + o, n))
-                        for s, f, o, n in zip(region, strides[j], out.shape, dst.shape)
+                    reduced = reduce_region(
+                        block, region, strides[j], dst.shape, method, fill_value
                     )
-                    if any(r.start >= r.stop for r in region):
-                        break
-                    block = out[tuple(slice(0, r.stop - r.start) for r in region)]
                     reduce_s += perf_counter() - t0
+                    if reduced is None:
+                        break
+                    block, region = reduced
                 t0 = perf_counter()
                 # write shard by shard so all-fill shards are skipped, as in
                 # _write_regions
@@ -436,6 +459,11 @@ def write_tiles(
                     if not (skip_fill and _is_all_fill(part, dst.fill_value)):
                         pending.append(write_shard(dst, sub, part))
                 write_s += perf_counter() - t0
+            else:  # no break: every dst holds part of the tile, so ram may too
+                if ram is not None:
+                    t0 = perf_counter()
+                    to_ram(block, region)
+                    reduce_s += perf_counter() - t0
         except BaseException:
             # settle this tile's uploads too, so none lands after the error
             wait([f for f in pending if f is not None])
@@ -447,6 +475,20 @@ def write_tiles(
             timer.add(block_s=read_s + reduce_s, reduce_s=reduce_s, write_s=write_s)
         if on_region is not None:
             on_region()
+
+    def to_ram(block: np.ndarray, region: Region) -> None:
+        assert ram is not None and ram_box is not None
+        for stride, shape in ram_steps:
+            reduced = reduce_region(block, region, stride, shape, method, fill_value)
+            if reduced is None:
+                return
+            block, region = reduced
+        ram[
+            tuple(
+                slice(r.start - b.start, r.stop - b.start)
+                for r, b in zip(region, ram_box)
+            )
+        ] = block
 
     uploads = _Uploads()
     return uploads.submit(
@@ -495,6 +537,32 @@ def downsample_level(
     return _write_regions(
         dst,
         get_block,
+        executor,
+        on_region=on_region,
+        timer=timer,
+        box=box,
+        skip_fill=skip_fill,
+    )
+
+
+def write_block(
+    block: np.ndarray,
+    dst: zarr.Array,
+    executor: ThreadPoolExecutor,
+    *,
+    box: Region,
+    on_region: Callable[[], None] | None = None,
+    timer: RegionTimer | None = None,
+    skip_fill: bool = True,
+) -> list[Future[None]]:
+    """Write ``block``, the ``box`` part of ``dst`` held in memory, shard by shard."""
+    return _write_regions(
+        dst,
+        lambda region: block[
+            tuple(
+                slice(r.start - b.start, r.stop - b.start) for r, b in zip(region, box)
+            )
+        ],
         executor,
         on_region=on_region,
         timer=timer,

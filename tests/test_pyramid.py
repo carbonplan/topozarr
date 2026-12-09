@@ -1242,6 +1242,18 @@ def test_levels_rejects_bool(create_dataset):
         create_pyramid(create_dataset(), levels=True)
 
 
+def test_ram_level_needs_every_level_above_the_tile_pass(create_dataset):
+    pyramid = create_pyramid(
+        create_dataset(nx=300, ny=260), levels=4, target_chunk_bytes=4096
+    )
+    plan = pyramid.summary(max_workers=4)
+    assert plan["ram_level"] == plan["tile_k"] + 1
+    # level 3 kept from the store: nothing above the tile pass may come from RAM
+    assert pyramid.summary(max_workers=4, levels=[0, 1, 2])["ram_level"] is None
+    # a level too big for the budget is read back from the store instead
+    assert pyramid.summary(max_workers=4, max_region_bytes=1)["ram_level"] is None
+
+
 def test_failed_write_leaves_no_uploads_in_flight(create_dataset):
     import asyncio
     import time
