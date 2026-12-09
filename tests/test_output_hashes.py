@@ -87,6 +87,23 @@ def _cf_packed() -> xr.Dataset:
     )
 
 
+def _src_chunked() -> xr.Dataset:
+    """Non-dask source with 300-px chunks: big enough that chunks_per_shard is
+    kept rather than flexed to 1 (changes levels 0-1 vs 0.4.2)."""
+    ny, nx = 1100, 1000
+    ds = xr.Dataset(
+        {"v": (("y", "x"), _field((ny, nx), "f4", None))},
+        coords={"x": np.arange(nx) * 30.0, "y": np.arange(ny)[::-1] * 30.0},
+    )
+    src = MemoryStore()
+    ds.to_zarr(
+        src, zarr_format=3, consolidated=False, encoding={"v": {"chunks": (300, 300)}}
+    )
+    return xr.open_zarr(src, consolidated=False, chunks=None).proj.assign_crs(
+        spatial_ref="EPSG:32610"
+    )
+
+
 def _full(ds: xr.Dataset, write: dict[str, Any], **kw: Any) -> MemoryStore:
     store = MemoryStore()
     create_pyramid(ds, **{**KW, **kw}).write(store, **write)
@@ -133,6 +150,10 @@ CASES["mean-cf-packed"] = lambda w: _full(_cf_packed(), w)
 CASES["mean-multi-var"] = _multi
 CASES["append"] = _appended
 CASES["region"] = _region
+# pinned after 0.4.2: non-dask sources keep chunks_per_shard
+CASES["mean-f4-src-chunks"] = lambda w: _full(
+    _src_chunked(), w, target_chunk_bytes=65536, chunks_per_shard=4
+)
 
 
 def _write_empty(write: dict[str, Any]) -> MemoryStore:

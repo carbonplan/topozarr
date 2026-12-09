@@ -15,6 +15,8 @@
  "mean-f4-nd/tiny": "d24fe85103b1cd33",
  "mean-f4-sparse/default": "043875e2aaf5dcf1",
  "mean-f4-sparse/tiny": "043875e2aaf5dcf1",
+ "mean-f4-src-chunks/default": "ba3cfe6364fdfcd2",
+ "mean-f4-src-chunks/tiny": "ba3cfe6364fdfcd2",
  "mean-f4-unsharded/default": "3dd2b2774b932bc8",
  "mean-f4-unsharded/tiny": "3dd2b2774b932bc8",
  "mean-f4-write-empty/default": "348857a2536cb8d1",

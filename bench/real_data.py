@@ -2,6 +2,7 @@
 
 python bench/real_data.py --case chm --size 65536 --out s3://carbonplan-scratch/topozarr-bench
 python bench/real_data.py --case synthetic --size 32768 --store icechunk --engine zarr
+python bench/real_data.py --case terrain --size 32768
 
 Per case: wall, Mpx/s, peak RSS, CPU %, wire bytes (psutil), and floors:
   net    = max(rx_bytes / GET_GBps, tx_bytes / PUT_GBps), rates measured with
@@ -19,7 +20,6 @@ import resource
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -36,14 +36,40 @@ CHM = ("us-west-2.opendata.source.coop", "tge-labs/meta-chm-v2/zarr/chm.zarr.ice
 # Amazon, 512-aligned so tiles line up with the source chunk grid
 CHM_ROW, CHM_COL = 17_150_464, 10_998_784
 WORLD = 20037508.342789244
-NAIP_DIR = Path(__file__).resolve().parents[1] / "handoff" / "naip-san-juans"
 
 
 CORES = os.cpu_count() or 1
 
 
+def _upsample(c: np.ndarray, s: int, size: int) -> np.ndarray:
+    """Bilinear upsample of a (size // s + 2)² grid to size², separable."""
+    f = np.arange(size, dtype=np.float32) / s
+    i = f.astype(np.intp)
+    f -= i
+    t = c[i] * (1 - f)[:, None] + c[i + 1] * f[:, None]
+    return t[:, i] * (1 - f) + t[:, i + 1] * f
+
+
+def terrain(size: int, rng: np.random.Generator) -> np.ndarray:
+    """1/f-ish elevation in metres at 0.1 m precision, with ~30% nodata in blobs."""
+    a = np.zeros((size, size), np.float32)
+    for s in (8192, 2048, 512, 128, 32, 8):
+        c = rng.standard_normal((size // s + 2,) * 2, dtype=np.float32)
+        a += _upsample(c, s, size) * (s / 8192) ** 0.8 * 400
+    a += rng.standard_normal((size, size), dtype=np.float32) * 0.3
+    np.round(a + 500, 1, out=a)
+    m = sum(
+        _upsample(rng.standard_normal((size // s + 2,) * 2, dtype=np.float32), s, size)
+        for s in (4096, 1024)
+    )
+    a[m < np.quantile(m[::64, ::64], 0.3)] = np.nan
+    return a
+
+
 def source(size: int, data: str, dtype: str) -> np.ndarray:
     rng = np.random.default_rng(0)
+    if data == "terrain":
+        return terrain(size, rng).astype(dtype, copy=False)
     if data == "smooth":
         y = np.sin(np.arange(size) / 300.0)[:, None]
         x = np.cos(np.arange(size) / 500.0)[None, :]
@@ -112,25 +138,12 @@ def open_chm(size: int) -> xr.Dataset:
     ).proj.assign_crs(spatial_ref="EPSG:3857")
 
 
-def open_naip() -> xr.Dataset:
-    # shortcut: reuses the gitignored handoff reader; move it into the repo if this case stays
-    sys.path.insert(0, str(NAIP_DIR))
-    import io_bench
-    import naip_san_juans as n
-
-    # set for GDAL on import; obstore parses it as a bool and the async reader
-    # passes request_payer itself
-    os.environ.pop("AWS_REQUEST_PAYER", None)
-    bbox, utm = io_bench.BBOX_MED
-    return io_bench.open_async(n.search(bbox), utm)
-
-
 def open_source(case: str, size: int) -> xr.Dataset:
     if case == "chm":
         return open_chm(size)
-    if case == "naip":
-        return open_naip()
-    a = source(size, "random", "float64")
+    a = source(
+        size, *(("terrain", "float32") if case == "terrain" else ("random", "float64"))
+    )
     return xr.Dataset(
         {"v": (("y", "x"), a)},
         coords={"x": np.arange(size) * 10.0, "y": np.arange(size)[::-1] * 10.0},
@@ -209,10 +222,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         topozarr.coarsen.is_dask = topozarr.metadata.is_dask = lambda ds: True
     ds = open_source(args.case, args.size)
     pyramid = create_pyramid(ds, levels="auto", method="mean")
-    if args.case == "naip":  # shards span all 4 bands: each COG block fetched once
-        for enc in pyramid.encoding.values():
-            if shards := enc["naip"].get("shards"):
-                enc["naip"]["shards"] = (4, *shards[1:])
     da = ds[next(iter(pyramid._coarsened_vars()))]
     if args.l0_shard:  # experiment only: override level-0 spatial shards
         enc0 = pyramid.encoding["/0"][da.name]
@@ -248,7 +257,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     reader = reader_only(ds, pyramid) if args.reader_floor else None
     l0 = stats[min(stats, key=int)]  # the tile pass reports under tile_k
     return {
-        "case": f"{args.case} {args.size if args.case != 'naip' else ''} {args.store} engine={args.engine} l0_shard={args.l0_shard} legacy_chunks={args.legacy_chunks} max_region_mb={args.max_region_mb}",
+        "case": f"{args.case} {args.size} {args.store} engine={args.engine} l0_shard={args.l0_shard} legacy_chunks={args.legacy_chunks} max_region_mb={args.max_region_mb}",
         "l0_encoding": pyramid.encoding["/0"][da.name],
         "wall_s": round(wall, 1),
         "Mpx_s": round(da.size / wall / 1e6, 1),
@@ -272,7 +281,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--case", choices=("synthetic", "chm", "naip"), default="synthetic")
+    p.add_argument(
+        "--case", choices=("synthetic", "terrain", "chm"), default="synthetic"
+    )
     p.add_argument("--size", type=int, default=32768)
     p.add_argument("--store", choices=("zarr", "icechunk"), default="zarr")
     p.add_argument("--engine", choices=("fast", "zarr"), default="fast")
