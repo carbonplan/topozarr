@@ -12,6 +12,17 @@
 - The first level above the tile pass that fits twice `max_region_bytes` is
   built in memory, and every coarser level is reduced from it, so none of those
   levels is read back from the store. `Pyramid.summary()` reports it as `ram_level`.
+- On a source that is not dask-backed, coarser levels reuse the level-0 chunk
+  wherever they still span a level-0 shard. Rasters whose sides are not a
+  power of 2 got a slightly different chunk per level before, so their shards
+  did not nest and the tile pass covered level 0 only. Pixel values are
+  unchanged; only the chunk and shard layout of those levels differs.
+- On a chunked source that is not dask-backed (for example a zarr or icechunk
+  store opened with `chunks=None`), `chunks_per_shard` is no longer flexed
+  down to fit the source chunk. The shard is a divisor or a multiple of the
+  source chunk instead. With 512-px source chunks, level 0 goes from
+  one 512² chunk per shard to 4×4 chunks of 768² per shard, so a store has
+  about 16x fewer objects. Dask-backed sources are unchanged.
 
 ## 0.4.2
 

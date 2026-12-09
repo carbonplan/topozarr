@@ -147,6 +147,8 @@ def create_level_encoding(
     target_chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     chunks_per_shard: ChunksPerShard | None = DEFAULT_CHUNKS_PER_SHARD,
     source_chunk_sizes: dict[str, int] | None = None,
+    flex_cps: bool = True,
+    level_chunks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     spatial_vars = {
         str(var_name): da
@@ -156,7 +158,14 @@ def create_level_encoding(
 
     encoding = {
         var_name: _create_var_encoding(
-            da, x_dim, y_dim, target_chunk_bytes, chunks_per_shard, source_chunk_sizes
+            da,
+            x_dim,
+            y_dim,
+            target_chunk_bytes,
+            chunks_per_shard,
+            source_chunk_sizes,
+            flex_cps,
+            level_chunks,
         )
         for var_name, da in spatial_vars.items()
     }
@@ -194,6 +203,8 @@ def _create_var_encoding(
     target_chunk_bytes: int,
     chunks_per_shard: ChunksPerShard | None,
     source_chunk_sizes: dict[str, int] | None = None,
+    flex_cps: bool = True,
+    level_chunks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     itemsize = da.dtype.itemsize
     ideal_chunk = get_ideal_dim(itemsize, target_chunk_bytes)
@@ -212,12 +223,18 @@ def _create_var_encoding(
     effective_cps: list[int] = []
     for idx, dim_name in spatial:
         snapped = None
-        if source_chunk_sizes is not None and dim_name in source_chunk_sizes:
+        fixed = (level_chunks or {}).get(dim_name)
+        # a coarser level that still spans a whole level-0 shard reuses the
+        # level-0 chunk, so the shard grids nest across levels
+        if fixed is not None and da.shape[idx] >= fixed * (chunks_per_shard or 1):
+            snapped = (fixed, chunks_per_shard)
+        elif source_chunk_sizes is not None and dim_name in source_chunk_sizes:
             snapped = snap_chunk_to_source(
                 da.shape[idx],
                 ideal_chunk,
                 source_chunk_sizes[dim_name],
                 chunks_per_shard,
+                flex=flex_cps,
             )
         if snapped is None:
             c, dim_cps = (
@@ -316,9 +333,10 @@ def recommend_encoding(
             leave unused widens non-spatial dims such as ``time`` or ``band``.
             Chunks along those dims stay at 1.
 
-            Treated as an upper bound on a chunked source: it is flexed down
-            per spatial dim where that is what makes the shard divide the
-            source chunk (see the note below).
+            Treated as an upper bound on a dask-backed source: it is flexed
+            down per spatial dim where that is what makes the shard divide the
+            source chunk (see the note below). On any other chunked source it
+            is kept, and the shard divides or is a multiple of the source chunk.
 
     Returns:
         ``{var_name: {"chunks": (...), "shards": (...)}}`` for variables over at
@@ -367,7 +385,13 @@ def recommend_encoding(
         target_chunk_bytes=target_chunk_bytes,
         chunks_per_shard=chunks_per_shard,
         source_chunk_sizes=_spatial_source_chunks(ds, x_dim, y_dim),
+        flex_cps=is_dask(ds),
     )
+
+
+def is_dask(ds: xr.Dataset) -> bool:
+    """Whether any data variable is dask-backed (so ``safe_chunks`` applies)."""
+    return any(da.chunks is not None for da in ds.data_vars.values())
 
 
 def _coord_resolution(values: np.ndarray, dim: str, fallback: float | None) -> float:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import xarray as xr
@@ -17,6 +17,7 @@ from .metadata import (
     create_level_encoding,
     create_multiscale_metadata,
     get_crs,
+    is_dask,
     recommend_encoding,
     strip_geozarr_attrs,
     validate_spatial_dims,
@@ -43,6 +44,20 @@ def _level_source_chunks(
         dim: chunk // factor if dim in spatial else chunk
         for dim, chunk in src_chunks.items()
     }
+
+
+def _l0_chunks(
+    enc0: dict[str, Any], ds: xr.Dataset, spatial: tuple[str, str]
+) -> dict[str, int]:
+    """Level-0 chunk per spatial dim, where every data variable over it agrees."""
+    sizes: dict[str, set[int]] = {dim: set() for dim in spatial}
+    for name, e in enc0.items():
+        if name not in ds.data_vars:
+            continue
+        for dim, c in zip(ds[name].dims, e["chunks"], strict=True):
+            if dim in spatial:
+                sizes[str(dim)].add(c)
+    return {dim: s.pop() for dim, s in sizes.items() if len(s) == 1}
 
 
 def _coarsen_coord(values: np.ndarray, factor: int) -> np.ndarray:
@@ -343,6 +358,10 @@ def create_pyramid(
             chunks_per_shard=chunks_per_shard,
         )
     }
+    dask = is_dask(ds)
+    # a non-dask source is read only at level 0; coarser levels reuse its
+    # chunk so their shards nest and one tile pass can cover several levels
+    l0_chunks = None if dask else _l0_chunks(full_encoding["/0"], ds, (x_dim, y_dim))
     for idx, template in level_templates.items():
         if idx == 0:
             continue
@@ -355,6 +374,8 @@ def create_pyramid(
             source_chunk_sizes=_level_source_chunks(
                 src_chunks, factors[idx], (x_dim, y_dim)
             ),
+            flex_cps=dask,
+            level_chunks=l0_chunks,
         )
 
     attrs = create_multiscale_metadata(
