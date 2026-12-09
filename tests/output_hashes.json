@@ -17,6 +17,8 @@
  "mean-f4-sparse/tiny": "043875e2aaf5dcf1",
  "mean-f4-unsharded/default": "3dd2b2774b932bc8",
  "mean-f4-unsharded/tiny": "3dd2b2774b932bc8",
+ "mean-f4-write-empty/default": "348857a2536cb8d1",
+ "mean-f4-write-empty/tiny": "348857a2536cb8d1",
  "mean-f4/default": "656016bce1c272bd",
  "mean-f4/tiny": "656016bce1c272bd",
  "mean-f8/default": "1227de7b8324a4a3",

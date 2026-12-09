@@ -1240,3 +1240,34 @@ def test_masked_integer_source_has_one_missing_marker():
 def test_levels_rejects_bool(create_dataset):
     with pytest.raises(ValueError, match="levels must be a positive int"):
         create_pyramid(create_dataset(), levels=True)
+
+
+def test_failed_write_leaves_no_uploads_in_flight(create_dataset):
+    import asyncio
+    import time
+
+    from zarr.storage import MemoryStore
+
+    class Flaky(MemoryStore):
+        sets = 0
+        late: list[str] = []
+        returned = False
+
+        async def set(self, key, value):
+            await asyncio.sleep(0.01)
+            if Flaky.returned:
+                Flaky.late.append(key)
+            if "/c/" in key:
+                Flaky.sets += 1
+                if Flaky.sets == 20:
+                    raise OSError("injected")
+            return await super().set(key, value)
+
+    pyramid = create_pyramid(
+        create_dataset(nx=2000, ny=2000), levels=3, target_chunk_bytes=8192
+    )
+    with pytest.raises(OSError, match="injected"):
+        pyramid.write(Flaky(), max_workers=4)
+    Flaky.returned = True
+    time.sleep(0.3)
+    assert Flaky.late == []

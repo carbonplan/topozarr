@@ -7,7 +7,7 @@ import math
 import os
 import threading
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import product
 from time import perf_counter
 from typing import Any
@@ -18,16 +18,23 @@ import zarr
 from topozarr_core import block_reduce
 from zarr.abc.codec import BytesBytesCodec
 from zarr.codecs import BytesCodec, ShardingCodec
-from zarr.codecs.sharding import MAX_UINT_64, ShardingCodecIndexLocation
-from zarr.core.array_spec import ArraySpec
-from zarr.core.buffer import default_buffer_prototype
-from zarr.core.codec_pipeline import fill_value_or_default
-from zarr.core.sync import _get_loop
 
+# zarr internals used only by write_shard; if a release moves them, writes fall
+# back to zarr's own pipeline instead of breaking import
 try:
-    from zarr.core.indexing import morton_order_iter as morton_order
-except ImportError:  # renamed in zarr 3.4
-    from zarr.core.indexing import morton_order_coords as morton_order
+    from zarr.codecs.sharding import MAX_UINT_64, ShardingCodecIndexLocation
+    from zarr.core.array_spec import ArraySpec
+    from zarr.core.buffer import default_buffer_prototype
+    from zarr.core.codec_pipeline import fill_value_or_default
+    from zarr.core.sync import _get_loop
+
+    try:
+        from zarr.core.indexing import morton_order_iter as morton_order
+    except ImportError:  # renamed in zarr 3.4
+        from zarr.core.indexing import morton_order_coords as morton_order
+    _FAST_SHARDS = True
+except ImportError:
+    _FAST_SHARDS = False
 
 Region = tuple[slice, ...]
 
@@ -142,15 +149,20 @@ def _is_all_fill(block: np.ndarray, fill_value: Any) -> bool:
 def _sharding(dst: zarr.Array) -> ShardingCodec | None:
     """The array's sharding codec if ``write_shard`` can encode it: bytes then
     bytes-to-bytes codecs, inside and for the index, index at the end."""
+    if not _FAST_SHARDS or not hasattr(dst, "_async_array"):
+        return None
     codecs = dst.metadata.codecs if dst.metadata.zarr_format == 3 else ()
     if len(codecs) != 1 or not isinstance(codecs[0], ShardingCodec):
         return None
     sc = codecs[0]
+    if not hasattr(sc, "_get_index_chunk_spec"):
+        return None
 
     def plain(chain: tuple[Any, ...]) -> bool:
-        return isinstance(chain[0], BytesCodec) and all(
-            isinstance(c, BytesBytesCodec) and hasattr(c, "_encode_sync")
-            for c in chain[1:]
+        return (
+            isinstance(chain[0], BytesCodec)
+            and all(isinstance(c, BytesBytesCodec) for c in chain[1:])
+            and all(hasattr(c, "_encode_sync") for c in chain)
         )
 
     # zarr >= 3.4 can order chunks other than Morton; only Morton is encoded here
@@ -196,13 +208,22 @@ def write_shard(
         prototype=proto,
     )
     fill = fill_value_or_default(spec)
-    # edge shards are padded with fill, as zarr does before encoding
-    padded = np.full(shard, fill, dtype=dst.dtype)
-    padded[tuple(slice(0, r.stop - r.start) for r in region)] = block
+    if block.shape == tuple(shard):
+        padded = block
+    else:
+        # edge shards are padded with fill, as zarr does before encoding
+        padded = np.full(shard, fill, dtype=dst.dtype)
+        padded[tuple(slice(0, r.stop - r.start) for r in region)] = block
     cps = tuple(s // c for s, c in zip(shard, sc.chunk_shape))
     index = np.full((*cps, 2), MAX_UINT_64, dtype="<u8")
     parts, offset = [], 0
     for coords in morton_order(cps):
+        # zarr never writes a chunk wholly past the array edge, even with
+        # write_empty_chunks
+        if any(
+            i * c >= r.stop - r.start for i, c, r in zip(coords, sc.chunk_shape, region)
+        ):
+            continue
         sel = tuple(slice(i * c, (i + 1) * c) for i, c in zip(coords, sc.chunk_shape))
         chunk = np.ascontiguousarray(padded[sel])
         nd = proto.nd_buffer.from_numpy_array(chunk)
@@ -240,13 +261,17 @@ class _Uploads:
     """One-region lag on async shard uploads, per worker thread.
 
     A worker waits for its previous region's uploads only after reading and
-    encoding the next, so on remote stores reads overlap writes. ``drain``
-    collects the uploads left after the last region of every thread.
+    encoding the next, so on remote stores reads overlap writes. Once every
+    region has finished or been cancelled, the uploads left over are waited
+    on that same thread, so none lands after a failed write returns; ``done``
+    then carries the first upload error, if any.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._prev: dict[int, list[Future[None]]] = {}
+        self._left = 0
+        self.done: Future[None] = Future()
 
     def swap(self, pending: list[Future[None]]) -> None:
         tid = threading.get_ident()
@@ -256,14 +281,30 @@ class _Uploads:
         for f in prev:
             f.result()
 
-    def drain(self, regions: list[Future[None]]) -> None:
-        for f in regions:
-            f.result()
+    def submit(
+        self, executor: ThreadPoolExecutor, fn: Callable[[Region], None], regions: Any
+    ) -> list[Future[None]]:
+        futures = [executor.submit(fn, r) for r in regions]
+        self._left = len(futures)
+        if not futures:
+            self.done.set_result(None)
+        for f in futures:
+            f.add_done_callback(self._region_done)
+        return [*futures, self.done]
+
+    def _region_done(self, _: Future[None]) -> None:
         with self._lock:
+            self._left -= 1
+            if self._left:
+                return
             rest = [f for v in self._prev.values() for f in v]
             self._prev.clear()
-        for f in rest:
-            f.result()
+        wait(rest)
+        err = next((f.exception() for f in rest if f.exception()), None)
+        if err is None:
+            self.done.set_result(None)
+        else:
+            self.done.set_exception(err)
 
 
 def _write_regions(
@@ -301,10 +342,7 @@ def _write_regions(
             on_region()
 
     uploads = _Uploads()
-    regions = [
-        executor.submit(one, region) for region in shard_aligned_regions(dst, box=box)
-    ]
-    return [*regions, executor.submit(uploads.drain, regions)]
+    return uploads.submit(executor, one, shard_aligned_regions(dst, box=box))
 
 
 def copy_region_shape(
@@ -370,33 +408,38 @@ def write_tiles(
         read_s = perf_counter() - t0
         reduce_s = write_s = 0.0
         pending: list[Future[None] | None] = []
-        for j, dst in enumerate(dsts):
-            if j:
+        try:
+            for j, dst in enumerate(dsts):
+                if j:
+                    t0 = perf_counter()
+                    out = block_reduce(block, strides[j], method, fill_value)
+                    # clamp to dst: a trailing partial window yields kernel output
+                    # that the trimmed level shape drops
+                    region = tuple(
+                        slice(s.start // f, min(s.start // f + o, n))
+                        for s, f, o, n in zip(region, strides[j], out.shape, dst.shape)
+                    )
+                    if any(r.start >= r.stop for r in region):
+                        break
+                    block = out[tuple(slice(0, r.stop - r.start) for r in region)]
+                    reduce_s += perf_counter() - t0
                 t0 = perf_counter()
-                out = block_reduce(block, strides[j], method, fill_value)
-                # clamp to dst: a trailing partial window yields kernel output
-                # that the trimmed level shape drops
-                region = tuple(
-                    slice(s.start // f, min(s.start // f + o, n))
-                    for s, f, o, n in zip(region, strides[j], out.shape, dst.shape)
-                )
-                if any(r.start >= r.stop for r in region):
-                    break
-                block = out[tuple(slice(0, r.stop - r.start) for r in region)]
-                reduce_s += perf_counter() - t0
-            t0 = perf_counter()
-            # write shard by shard so all-fill shards are skipped, as in
-            # _write_regions
-            grid = dst.shards or dst.chunks
-            for sub in grid_regions(grid, region):
-                local = tuple(
-                    slice(a.start - r.start, a.stop - r.start)
-                    for a, r in zip(sub, region)
-                )
-                part = block[local]
-                if not (skip_fill and _is_all_fill(part, dst.fill_value)):
-                    pending.append(write_shard(dst, sub, part))
-            write_s += perf_counter() - t0
+                # write shard by shard so all-fill shards are skipped, as in
+                # _write_regions
+                grid = dst.shards or dst.chunks
+                for sub in grid_regions(grid, region):
+                    local = tuple(
+                        slice(a.start - r.start, a.stop - r.start)
+                        for a, r in zip(sub, region)
+                    )
+                    part = block[local]
+                    if not (skip_fill and _is_all_fill(part, dst.fill_value)):
+                        pending.append(write_shard(dst, sub, part))
+                write_s += perf_counter() - t0
+        except BaseException:
+            # settle this tile's uploads too, so none lands after the error
+            wait([f for f in pending if f is not None])
+            raise
         t0 = perf_counter()
         uploads.swap([f for f in pending if f is not None])
         write_s += perf_counter() - t0
@@ -406,11 +449,9 @@ def write_tiles(
             on_region()
 
     uploads = _Uploads()
-    tiles = [
-        executor.submit(one, region)
-        for region in shard_aligned_regions(dsts[0], tile_shape, box)
-    ]
-    return [*tiles, executor.submit(uploads.drain, tiles)]
+    return uploads.submit(
+        executor, one, shard_aligned_regions(dsts[0], tile_shape, box)
+    )
 
 
 def downsample_level(

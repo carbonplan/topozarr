@@ -16,8 +16,10 @@ import pandas as pd
 import pytest
 import xarray as xr
 import xproj  # noqa: F401 - registers .proj accessor
+import zarr
 from zarr.storage import MemoryStore
 
+from topozarr import engine
 from topozarr.coarsen import create_pyramid
 
 HASHES = Path(__file__).parent / "output_hashes.json"
@@ -133,6 +135,15 @@ CASES["append"] = _appended
 CASES["region"] = _region
 
 
+def _write_empty(write: dict[str, Any]) -> MemoryStore:
+    # edge shards: chunks wholly past the array edge are still not written
+    with zarr.config.set({"array.write_empty_chunks": True}):
+        return _full(_ds("f4"), write)
+
+
+CASES["mean-f4-write-empty"] = _write_empty
+
+
 def _digest(store: MemoryStore) -> str:
     """One hash over every stored key and its bytes."""
     h = hashlib.sha256()
@@ -160,3 +171,10 @@ def test_output_hashes(case: str, write: str, expected: dict[str, str]) -> None:
         expected[key] = got
         return
     assert got == expected[key], f"{key}: stored bytes differ from 0.4.2"
+
+
+def test_fallback_without_zarr_internals(monkeypatch, expected) -> None:
+    # if zarr moves the internals write_shard uses, writes go through zarr itself
+    monkeypatch.setattr(engine, "_FAST_SHARDS", False)
+    got = _digest(CASES["mean-f4"](WRITES["default"]))
+    assert got == expected["mean-f4/default"]
