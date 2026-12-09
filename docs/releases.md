@@ -1,5 +1,15 @@
 # Release notes
 
+## Unreleased
+
+### Changed
+
+- Faster writes to object storage, with byte-identical output. Shards are
+  encoded whole and uploaded without blocking the worker, each worker reads
+  its next tile while the previous tile uploads, and level metadata is
+  written for all levels at once, each group's attributes in one write
+  rather than one per key.
+
 ## 0.4.2
 
 ### Added

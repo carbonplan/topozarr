@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import threading
@@ -15,6 +16,18 @@ import numpy as np
 import psutil
 import zarr
 from topozarr_core import block_reduce
+from zarr.abc.codec import BytesBytesCodec
+from zarr.codecs import BytesCodec, ShardingCodec
+from zarr.codecs.sharding import MAX_UINT_64, ShardingCodecIndexLocation
+from zarr.core.array_spec import ArraySpec
+from zarr.core.buffer import default_buffer_prototype
+from zarr.core.codec_pipeline import fill_value_or_default
+from zarr.core.sync import _get_loop
+
+try:
+    from zarr.core.indexing import morton_order_iter as morton_order
+except ImportError:  # renamed in zarr 3.4
+    from zarr.core.indexing import morton_order_coords as morton_order
 
 Region = tuple[slice, ...]
 
@@ -126,6 +139,133 @@ def _is_all_fill(block: np.ndarray, fill_value: Any) -> bool:
     return bool((block == fill_value).all())
 
 
+def _sharding(dst: zarr.Array) -> ShardingCodec | None:
+    """The array's sharding codec if ``write_shard`` can encode it: bytes then
+    bytes-to-bytes codecs, inside and for the index, index at the end."""
+    codecs = dst.metadata.codecs if dst.metadata.zarr_format == 3 else ()
+    if len(codecs) != 1 or not isinstance(codecs[0], ShardingCodec):
+        return None
+    sc = codecs[0]
+
+    def plain(chain: tuple[Any, ...]) -> bool:
+        return isinstance(chain[0], BytesCodec) and all(
+            isinstance(c, BytesBytesCodec) and hasattr(c, "_encode_sync")
+            for c in chain[1:]
+        )
+
+    # zarr >= 3.4 can order chunks other than Morton; only Morton is encoded here
+    if getattr(sc, "subchunk_write_order", "morton") != "morton":
+        return None
+    if sc.index_location != ShardingCodecIndexLocation.end:
+        return None
+    return sc if plain(sc.codecs) and plain(sc.index_codecs) else None
+
+
+def write_shard(
+    dst: zarr.Array, region: Region, block: np.ndarray
+) -> Future[None] | None:
+    """``dst[region] = block``. A region that is exactly one shard is encoded
+    here with the array's own codec objects and stored with one ``set``,
+    skipping zarr-python's async per-chunk pipeline; the bytes are the same
+    (pinned by tests/test_output_hashes.py). That store call is not awaited: the
+    returned future lets the caller encode the next shard meanwhile, which
+    matters on high-latency stores. Anything else, or a store on the zarrs
+    pipeline (faster: it encodes a shard's chunks in parallel), goes through
+    zarr.
+    """
+    zarrs_active = zarr.config.get("codec_pipeline.path").startswith("zarrs.")
+    sc = None if zarrs_active else _sharding(dst)
+    shard = dst.shards or ()
+    whole = (
+        sc is not None
+        and block.dtype == dst.dtype
+        and all(
+            r.start % s == 0 and r.stop == min(r.start + s, n)
+            for r, s, n in zip(region, shard, dst.shape)
+        )
+    )
+    if not whole:
+        dst[region] = block
+        return None
+    proto = default_buffer_prototype()
+    spec = ArraySpec(
+        shape=sc.chunk_shape,
+        dtype=dst.metadata.dtype,
+        fill_value=dst.metadata.fill_value,
+        config=dst._async_array.config,
+        prototype=proto,
+    )
+    fill = fill_value_or_default(spec)
+    # edge shards are padded with fill, as zarr does before encoding
+    padded = np.full(shard, fill, dtype=dst.dtype)
+    padded[tuple(slice(0, r.stop - r.start) for r in region)] = block
+    cps = tuple(s // c for s, c in zip(shard, sc.chunk_shape))
+    index = np.full((*cps, 2), MAX_UINT_64, dtype="<u8")
+    parts, offset = [], 0
+    for coords in morton_order(cps):
+        sel = tuple(slice(i * c, (i + 1) * c) for i, c in zip(coords, sc.chunk_shape))
+        chunk = np.ascontiguousarray(padded[sel])
+        nd = proto.nd_buffer.from_numpy_array(chunk)
+        # zarr's all_equal scans the whole chunk; a first element that differs
+        # (under the same comparison) settles it for a dense chunk
+        head = proto.nd_buffer.from_numpy_array(chunk.reshape(-1)[:1])
+        if (
+            not spec.config.write_empty_chunks
+            and head.all_equal(fill)
+            and nd.all_equal(fill)
+        ):
+            continue
+        buf = sc.codecs[0]._encode_sync(nd, spec)
+        for codec in sc.codecs[1:]:
+            buf = codec._encode_sync(buf, spec)
+        index[coords] = (offset, len(buf))
+        offset += len(buf)
+        parts.append(buf)
+    key = dst.store_path / dst.metadata.encode_chunk_key(
+        tuple(r.start // s for r, s in zip(region, shard))
+    )
+    if not parts:
+        return asyncio.run_coroutine_threadsafe(key.delete(), _get_loop())
+    ispec = sc._get_index_chunk_spec(cps)
+    ibuf = sc.index_codecs[0]._encode_sync(
+        proto.nd_buffer.from_numpy_array(index), ispec
+    )
+    for codec in sc.index_codecs[1:]:
+        ibuf = codec._encode_sync(ibuf, ispec)
+    buf = proto.buffer.create_zero_length().combine([*parts, ibuf])
+    return asyncio.run_coroutine_threadsafe(key.set(buf), _get_loop())
+
+
+class _Uploads:
+    """One-region lag on async shard uploads, per worker thread.
+
+    A worker waits for its previous region's uploads only after reading and
+    encoding the next, so on remote stores reads overlap writes. ``drain``
+    collects the uploads left after the last region of every thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._prev: dict[int, list[Future[None]]] = {}
+
+    def swap(self, pending: list[Future[None]]) -> None:
+        tid = threading.get_ident()
+        with self._lock:
+            prev = self._prev.get(tid, [])
+            self._prev[tid] = pending
+        for f in prev:
+            f.result()
+
+    def drain(self, regions: list[Future[None]]) -> None:
+        for f in regions:
+            f.result()
+        with self._lock:
+            rest = [f for v in self._prev.values() for f in v]
+            self._prev.clear()
+        for f in rest:
+            f.result()
+
+
 def _write_regions(
     dst: zarr.Array,
     get_block: Callable[[Region], np.ndarray],
@@ -149,8 +289,8 @@ def _write_regions(
         block = get_block(region)
         t1 = perf_counter()
         skipped = skip_fill and _is_all_fill(block, fill_value)
-        if not skipped:
-            dst[region] = block
+        pending = None if skipped else write_shard(dst, region, block)
+        uploads.swap([] if pending is None else [pending])
         if timer is not None:
             timer.add(
                 block_s=t1 - t0,
@@ -160,9 +300,11 @@ def _write_regions(
         if on_region is not None:
             on_region()
 
-    return [
+    uploads = _Uploads()
+    regions = [
         executor.submit(one, region) for region in shard_aligned_regions(dst, box=box)
     ]
+    return [*regions, executor.submit(uploads.drain, regions)]
 
 
 def copy_region_shape(
@@ -227,6 +369,7 @@ def write_tiles(
             block = pack(block)
         read_s = perf_counter() - t0
         reduce_s = write_s = 0.0
+        pending: list[Future[None] | None] = []
         for j, dst in enumerate(dsts):
             if j:
                 t0 = perf_counter()
@@ -252,17 +395,22 @@ def write_tiles(
                 )
                 part = block[local]
                 if not (skip_fill and _is_all_fill(part, dst.fill_value)):
-                    dst[sub] = part
+                    pending.append(write_shard(dst, sub, part))
             write_s += perf_counter() - t0
+        t0 = perf_counter()
+        uploads.swap([f for f in pending if f is not None])
+        write_s += perf_counter() - t0
         if timer is not None:
             timer.add(block_s=read_s + reduce_s, reduce_s=reduce_s, write_s=write_s)
         if on_region is not None:
             on_region()
 
-    return [
+    uploads = _Uploads()
+    tiles = [
         executor.submit(one, region)
         for region in shard_aligned_regions(dsts[0], tile_shape, box)
     ]
+    return [*tiles, executor.submit(uploads.drain, tiles)]
 
 
 def downsample_level(

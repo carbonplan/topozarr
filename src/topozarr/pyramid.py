@@ -612,7 +612,8 @@ class Pyramid:
                     f"{self.levels}); create the pyramid with matching settings, "
                     "or pass mode='w' to rebuild the store"
                 )
-        root.attrs.update(self.attrs)
+        # attrs.update rewrites zarr.json once per key: one put instead
+        root.attrs.put({**root.attrs.asdict(), **self.attrs})
         # levels kept from the store (e.g. a virtual level 0) get the CRS too
         for lvl in set(self.level_templates) - write_levels_set:
             if str(lvl) in root:
@@ -625,73 +626,46 @@ class Pyramid:
         timer = None
         # tqdm closes on exit
         with _codec_pipeline(store), nullcontext() if pbar is None else pbar:
+            # level metadata is many small sequential round trips; on remote
+            # stores it dominated small levels, so all levels set up at once
+            with ThreadPoolExecutor(len(write_levels)) as ex:
+                dsts = dict(
+                    zip(
+                        write_levels,
+                        ex.map(
+                            lambda lvl: self._setup_level(root, store, lvl),
+                            write_levels,
+                        ),
+                    )
+                )
             for lvl in write_levels:
                 # the tile pass (levels 0..tile_k) is timed as one level
                 if lvl == 0 or lvl > tile_k:
                     t_level = perf_counter()
                     timer = RegionTimer() if stats else None
-                template = self.level_templates[lvl]
-                # coords + non-spatial vars + level attrs via xarray
-                side = template.drop_vars(coarsened_vars, errors="ignore")
-                p = self._partial
-                if p is None:
-                    level_enc = self.encoding.get(f"/{lvl}", {})
-                    side.to_zarr(
-                        store,
-                        group=str(lvl),
-                        mode="a",
-                        zarr_format=3,
-                        consolidated=False,
-                        encoding={
-                            name: enc
-                            for name, enc in level_enc.items()
-                            if name in side.variables
-                        },
-                    )
-                else:
-                    # vars without the dim stay as stored; xarray keeps the
-                    # store's encoding (and refuses a new one) for the rest.
-                    # Runs before the level's arrays grow, so xarray sees
-                    # consistent dim lengths.
-                    side = side.drop_vars(
-                        [v for v in side.variables if p.dim not in side[v].dims]
-                    )
-                    stop = p.start + template.sizes[p.dim]
-                    if side.variables:
-                        side.to_zarr(
-                            store,
-                            group=str(lvl),
-                            mode="a",
-                            zarr_format=3,
-                            consolidated=False,
-                            append_dim=p.dim if p.append else None,
-                            region=None if p.append else {p.dim: slice(p.start, stop)},
-                        )
-                root[str(lvl)].attrs.update(level_group_attrs(self.attrs, lvl))
                 if not coarsened_vars:
                     continue
-                level_group = cast(zarr.Group, root[str(lvl)])
-
                 if lvl <= tile_k:
                     for name in coarsened_vars:
-                        tile_dsts[name].append(self._dst(level_group, lvl, name))
+                        tile_dsts[name].append(dsts[lvl][name])
                     if lvl < tile_k:
                         continue
 
                 workers = passes[lvl]["workers"]
                 with ThreadPoolExecutor(workers) as ex:
-                    futures = [
-                        future
-                        for name in coarsened_vars
-                        for future in (
-                            write_tiles(
+                    futures = []
+                    for name in coarsened_vars:
+                        fill = _to_python(self.fill_values.get(name))
+                        dst = dsts[lvl][name]
+                        if lvl == tile_k:
+                            futures += write_tiles(
                                 self.source[name].variable,
                                 tile_dsts[name],
                                 [()]
                                 + [self._stride(j, name) for j in range(1, lvl + 1)],
                                 tile_shape=tiles[name],
                                 method=self.method,
-                                fill_value=_to_python(self.fill_values.get(name)),
+                                fill_value=fill,
                                 executor=ex,
                                 on_region=on_region,
                                 timer=timer,
@@ -699,18 +673,18 @@ class Pyramid:
                                 box=self._box(0, name),
                                 skip_fill=self._skip_fill,
                             )
-                            if lvl == tile_k
-                            else self._write_var(
-                                root,
-                                level_group,
+                        else:
+                            futures += self._write_var(
+                                dsts[lvl - 1][name]
+                                if lvl - 1 in dsts
+                                else cast(zarr.Array, root[f"{lvl - 1}/{name}"]),
+                                dst,
                                 lvl,
                                 name,
                                 executor=ex,
                                 on_region=on_region,
                                 timer=timer,
                             )
-                        )
-                    ]
                     try:
                         for future in futures:
                             future.result()
@@ -729,10 +703,59 @@ class Pyramid:
                     }
         return all_stats if stats else None
 
+    def _setup_level(
+        self, root: zarr.Group, store: Any, lvl: int
+    ) -> dict[str, zarr.Array]:
+        """Write level ``lvl``'s coords, non-spatial vars and attrs; return its
+        coarsened arrays, created (or grown, for an append) and ready to fill."""
+        coarsened_vars = self._coarsened_vars()
+        template = self.level_templates[lvl]
+        # coords + non-spatial vars + level attrs via xarray
+        side = template.drop_vars(coarsened_vars, errors="ignore")
+        p = self._partial
+        if p is None:
+            level_enc = self.encoding.get(f"/{lvl}", {})
+            side.to_zarr(
+                store,
+                group=str(lvl),
+                mode="a",
+                zarr_format=3,
+                consolidated=False,
+                encoding={
+                    name: enc
+                    for name, enc in level_enc.items()
+                    if name in side.variables
+                },
+            )
+        else:
+            # vars without the dim stay as stored; xarray keeps the
+            # store's encoding (and refuses a new one) for the rest.
+            # Runs before the level's arrays grow, so xarray sees
+            # consistent dim lengths.
+            side = side.drop_vars(
+                [v for v in side.variables if p.dim not in side[v].dims]
+            )
+            stop = p.start + template.sizes[p.dim]
+            if side.variables:
+                side.to_zarr(
+                    store,
+                    group=str(lvl),
+                    mode="a",
+                    zarr_format=3,
+                    consolidated=False,
+                    append_dim=p.dim if p.append else None,
+                    region=None if p.append else {p.dim: slice(p.start, stop)},
+                )
+        level_group = cast(zarr.Group, root[str(lvl)])
+        level_group.attrs.put(
+            {**level_group.attrs.asdict(), **level_group_attrs(self.attrs, lvl)}
+        )
+        return {name: self._dst(level_group, lvl, name) for name in coarsened_vars}
+
     def _write_var(
         self,
-        root: zarr.Group,
-        level_group: zarr.Group,
+        src: zarr.Array,
+        dst: zarr.Array,
         lvl: int,
         name: str,
         *,
@@ -740,10 +763,10 @@ class Pyramid:
         on_region: Callable[[], None] | None,
         timer: RegionTimer | None = None,
     ) -> list[Future[None]]:
-        """Block-reduce level ``lvl - 1`` of ``name`` into level ``lvl``."""
+        """Block-reduce level ``lvl - 1`` of ``name`` (``src``) into ``dst``."""
         return downsample_level(
-            cast(zarr.Array, root[f"{lvl - 1}/{name}"]),
-            self._dst(level_group, lvl, name),
+            src,
+            dst,
             stride=self._stride(lvl, name),
             method=self.method,
             fill_value=_to_python(self.fill_values.get(name)),
