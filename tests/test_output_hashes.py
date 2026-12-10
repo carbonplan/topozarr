@@ -39,7 +39,8 @@ def _field(shape: tuple[int, ...], dtype: str, fill: Any, seed: int = 0) -> np.n
     yy, xx = np.meshgrid(np.arange(shape[-2]), np.arange(shape[-1]), indexing="ij")
     smooth = np.sin(yy / 17.0) + np.cos(xx / 23.0)
     v = np.broadcast_to(smooth, shape) + rng.normal(0, 0.3, shape)
-    v = (v * 20 + 50).astype(dtype) if np.dtype(dtype).kind in "iu" else v.astype(dtype)
+    # via f4: the last f8 bit of sin/cos differs between platforms
+    v = (v * 20 + 50 if np.dtype(dtype).kind in "iu" else v.astype("f4")).astype(dtype)
     if np.dtype(dtype).kind in "iu":
         v = v.clip(0, 200).astype(dtype)
     hole = (Ellipsis, slice(10, 40), slice(5, 70))
