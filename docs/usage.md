@@ -126,7 +126,13 @@ Open the store in [zarr-layer](https://zarr-layer.demo.carbonplan.org/) to view 
 
 ## Appending and replacing time steps
 
-A store that grows over time, such as a daily climate archive, doesn't need a full rebuild for each update. Plan a pyramid from only the new time steps and pass `append_dim`. Every level grows along that dimension, and only the new steps are computed. To overwrite steps already in the store, such as when final data replaces preliminary data, pass `region` instead:
+A store that grows over time, such as a daily climate archive, doesn't need a full rebuild for each update. Plan a pyramid from only the new time steps and pass `append_dim`. Every level grows along that dimension, and only the new steps are computed. To overwrite steps already in the store, such as when final data replaces preliminary data, pass `region` instead.
+
+<div class="tz-figure">
+--8<-- "docs/assets/figures/append-region.svg"
+</div>
+
+Both need `mode="a"`:
 
 ```python exec="on" source="above" session="usage"
 kw = dict(levels=3, x_dim="lon", y_dim="lat")
@@ -144,13 +150,35 @@ create_pyramid(ds.isel(time=slice(-1, None)), **kw).write(
 )
 ```
 
-Both need `mode="a"`. The store must hold every level, and its arrays must match the new pyramid in everything except their length along the dimension, including the CRS and the x/y grid. An append must supply every variable that has the dimension; a `region` write may supply only some of them. The store keeps its own chunks and shards. Before writing, `region` checks that the stored coordinate values match the source, and `append_dim` checks that the new values all come after the stored ones. Coarse levels often have shards that span many time steps, so each append also rewrites the shards it touches. If an append fails partway, `write` cuts the arrays back to their old length before raising, so you can retry it. If a `region` write fails, run it again: until then that range holds a mix of old and new values. Neither helps if the process is killed or the store stays unreachable. A plain Zarr store is then left with longer arrays and missing data; rebuild it with `mode="w"`. With Icechunk, commit only after `write` returns.
+`write` checks the new data against the store and raises before writing anything if they don't match:
+
+- **Levels and arrays:** the store must hold every level, and its arrays must match the new pyramid in everything except their length along the dimension. That includes the CRS and the x/y grid.
+- **Variables:** an append must supply every variable that has the dimension. A `region` write can supply only some of them.
+- **Coordinates:** appended values must all come after the stored ones. For `region`, the stored values must equal the source's.
+
+The store keeps its own layout and attributes:
+
+- **Shards:** coarse levels often have shards that span many time steps, so each write also rewrites the stored steps that share a shard with the new ones.
+- **Steps per shard:** the first write sets this for good. A store started from a single time step gets one step per shard on every level, so it ends up with many small objects. Start with more steps, or set larger `shards` in `pyramid.encoding` before the first write (see [Custom chunks and shards](tuning.md#chunks-and-shards)).
+- **Attributes:** level groups keep the attributes they have. New dataset attributes on the source are ignored there.
+- **Consolidated metadata:** `write` drops it. If you use it, run `zarr.consolidate_metadata` again afterwards.
+
+If a write fails:
+
+- **Append:** `write` cuts the arrays back to their old length before raising, so you can retry it.
+- **Region:** run it again. Until then, that range holds a mix of old and new values.
+- **Killed process or unreachable store:** a plain Zarr store can be left with longer arrays and missing data. Rebuild it with `mode="w"`. With Icechunk, commit only after `write` returns.
+
+!!! warning "Run one append or region write at a time"
+
+    Two writes to the same plain Zarr store can rewrite the same shard, even
+    for different time steps, and one of them loses its data.
 
 The store also keeps the time units of its first write. A store started from a single midnight step is saved in whole days, so `write` refuses to append hourly steps to it. Set finer units on the source before the first write: `ds["time"].encoding["units"] = "hours since 1970-01-01"`. In the same way, non-spatial variables stored as integers only take values that fit that type.
 
 ## Single-resolution stores
 
-Small datasets often don't need a pyramid. `zarr-layer` can render a single-resolution store as long as its chunks are sized for the web. `attach_geozarr_metadata` adds the GeoZarr attributes, and `recommend_encoding` returns the same chunking that `create_pyramid` uses for each level:
+Small datasets often don't need a pyramid. `zarr-layer` can render a single-resolution store as long as its chunks are sized for the web. `attach_geozarr_metadata` adds the GeoZarr attributes, and `recommend_encoding` returns the same chunking that `create_pyramid` uses for level `0`:
 
 ```python exec="on" source="above" session="usage"
 from topozarr import attach_geozarr_metadata, recommend_encoding

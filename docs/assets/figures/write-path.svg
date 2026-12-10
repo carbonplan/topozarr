@@ -1,4 +1,4 @@
-<svg role="img" aria-label="Each worker writes a level-0 tile, block-reduces it, and writes levels 1 to k" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 290" width="800" height="290">
+<svg role="img" aria-label="Each worker writes a level-0 tile, block-reduces it, and writes levels 1 to k; it then reduces into level 3 in memory, and coarser levels are reduced from that" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 290" width="800" height="290">
 <defs>
 <pattern id="wp-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
 <line x1="0" y1="0" x2="0" y2="6" stroke-width="2" style="stroke:var(--tz-fig-muted)">
@@ -70,7 +70,7 @@
 <rect x="96" y="128" width="480" height="28" fill="none" stroke-width="1.6" style="stroke:var(--tz-fig-fg)">
 </rect>
 <text x="84" y="146" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" text-anchor="end" style="fill:var(--tz-fig-fg)">2 = k</text>
-<rect x="96" y="84" width="480" height="28" fill="url(#wp-hatch)" stroke="none" stroke-width="1">
+<rect x="216" y="84" width="120" height="28" stroke="none" stroke-width="1" style="fill:var(--tz-fig-tint)">
 </rect>
 <line x1="336" y1="84" x2="336" y2="112" stroke-width="0.8" stroke-linecap="round" style="stroke:var(--tz-fig-secondary)">
 </line>
@@ -91,6 +91,14 @@
 </line>
 <polygon points="276,158 279.6,164 272.4,164" stroke="none" stroke-width="1" stroke-linejoin="round" style="fill:var(--tz-fig-fg)">
 </polygon>
+<line x1="276" y1="126" x2="276" y2="120" stroke-width="1.4" stroke-linecap="round" style="stroke:var(--tz-fig-fg)">
+</line>
+<polygon points="276,114 279.6,120 272.4,120" stroke="none" stroke-width="1" stroke-linejoin="round" style="fill:var(--tz-fig-fg)">
+</polygon>
+<line x1="336" y1="82" x2="336" y2="76" stroke-width="1.4" stroke-linecap="round" style="stroke:var(--tz-fig-fg)">
+</line>
+<polygon points="336,70 339.6,76 332.4,76" stroke="none" stroke-width="1" stroke-linejoin="round" style="fill:var(--tz-fig-fg)">
+</polygon>
 <text x="156" y="264" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="middle" style="fill:var(--tz-fig-secondary)">tile 1</text>
 <text x="276" y="264" font-family="Relative, sans-serif" font-size="12" text-anchor="middle" font-weight="500" style="fill:var(--tz-fig-fg)">tile 2</text>
 <text x="396" y="264" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="middle" style="fill:var(--tz-fig-secondary)">tile 3</text>
@@ -99,6 +107,8 @@
 <text x="604" y="234" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">1  write tile to level 0</text>
 <text x="626" y="162" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">reduce, then write</text>
 <text x="604" y="146" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">2  each level 1..k:</text>
-<text x="604" y="102" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-secondary)">above k: reduced from</text>
-<text x="604" y="118" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-secondary)">the stored level below</text>
+<text x="604" y="94" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">3  reduce into level 3,</text>
+<text x="626" y="110" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">held in memory</text>
+<text x="604" y="50" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">4  coarser levels:</text>
+<text x="626" y="66" font-family="Relative Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" text-anchor="start" style="fill:var(--tz-fig-fg)">reduced from memory</text>
 </svg>

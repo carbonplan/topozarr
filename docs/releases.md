@@ -19,7 +19,8 @@
 
 - An append that fails partway is undone, so it can be retried. Before, the
   store had to be rebuilt.
-- Faster writes to object storage, with byte-identical output. Shards are
+- Faster writes to object storage, with byte-identical output: 3.3 to 4.6x
+  faster than 0.4.2 on S3 in our benchmarks. Shards are
   encoded whole and uploaded without blocking the worker, each worker reads
   its next tile while the previous tile uploads, and level metadata is
   written for all levels at once, each group's attributes in one write

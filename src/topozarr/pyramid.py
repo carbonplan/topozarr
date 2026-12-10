@@ -589,7 +589,8 @@ class Pyramid:
                 layout (resampling method, shape); otherwise this raises.
             max_workers: Thread pool size for tile/region processing. ``None``
                 derives a default from the CPU count and available memory
-                (peak memory is roughly ``max_workers * 5 * region_bytes``).
+                (peak memory is roughly ``max_workers * 5 * region_bytes``,
+                plus the level held in memory).
                 The tile pass needs at least this many tiles; with fewer, k
                 is lowered until there are enough.
             levels: Subset of levels to write (e.g. ``[1, 2]``).
@@ -599,7 +600,8 @@ class Pyramid:
                 empty subset raises.
             max_region_bytes: Memory budget per level-0 tile. Tiles are
                 widened to cover whole source chunks when that fits the
-                budget, so each source chunk is read once.
+                budget, so each source chunk is read once. Also caps the level
+                held in memory, at twice this value.
             progress: Show a tqdm progress bar over written tiles/regions
                 (requires ``tqdm``).
             stats: Collect and return per-level timing stats: region shapes,
@@ -612,15 +614,16 @@ class Pyramid:
                 grows along the dim; only the new slices are computed. Needs
                 ``mode="a"``, all levels in the store, and arrays matching
                 this pyramid apart from their length along the dim. The
-                store's chunks and shards are kept.
+                store's chunks and shards are kept. A failed append is undone,
+                so it can be retried.
             region: ``{dim: slice(a, b)}`` to overwrite slices ``a:b`` of a
                 non-spatial dim on every level, with ``b - a`` equal to the
                 source length. Same requirements as ``append_dim``, and the
                 stored coordinate over ``a:b`` must equal the source's. A
-                failed append is undone, so it can be retried; a failed region
-                write leaves ``a:b`` part old, part new until it is rerun. If
-                the process may be killed, use an Icechunk session and commit
-                only on success.
+                failed region write leaves ``a:b`` part old, part new until it
+                is rerun. If the process may be killed during either kind of
+                write, use an Icechunk session and commit only on success.
+
         Examples:
             Write all levels to a local store:
 
@@ -1312,7 +1315,8 @@ class Pyramid:
 
         Deep levels of a Dask-backed source can outrun the chunk band that
         ``recommend_encoding`` flexes to (see its ``Note``); if ``to_zarr``
-        raises on ``safe_chunks``, pass ``safe_chunks=False``.
+        raises on ``safe_chunks``, pass ``align_chunks=True``. Don't pass
+        ``safe_chunks=False``: parallel writes to one shard can lose data.
 
         Values match [write][topozarr.pyramid.Pyramid.write] exactly, source
         dtype and ``_FillValue`` included, at the cost of an ``f8`` intermediate

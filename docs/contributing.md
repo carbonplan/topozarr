@@ -14,6 +14,12 @@ Run the tests:
 uv run pytest -n auto
 ```
 
+`tests/output_hashes.json` pins the exact bytes `write` stores. If you change the output on purpose, regenerate it:
+
+```bash
+TOPOZARR_REGEN_HASHES=1 uv run pytest tests/test_output_hashes.py
+```
+
 Run the conformance tests against the GeoZarr spec (requires the `conformance` group):
 
 ```bash

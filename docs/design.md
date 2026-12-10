@@ -39,8 +39,13 @@ levels `0..k`. Each worker:
 2. For each level `1..k`, reduces the previous level's block with the Rust
    kernel (`topozarr_core.block_reduce`), then writes the result.
 
-This way, levels `0..k` never re-read from the store or share buffers between
-workers.
+This way, levels `0..k` are never read back from the store. Each tile is then
+reduced further into its own part of a coarser level held in memory, and the
+remaining levels are built from that one.
+
+Each worker uploads its shards in the background, at most 4 at a time, so it
+can read its next tile while the last one uploads. Unsharded arrays and custom
+codec pipelines, such as `zarrs`, finish each upload before moving on.
 
 <div class="tz-figure">
 --8<-- "docs/assets/figures/write-path.svg"
@@ -49,8 +54,20 @@ workers.
 ??? note "How `k` is chosen"
 
     `k` is the deepest level whose tile still fits in `max_region_bytes` and
-    leaves at least one tile per worker. Each level after `k` is reduced
-    from the previous level, which is already written.
+    leaves at least one tile per worker.
+
+??? note "How levels above `k` are built"
+
+    The first level above `k` that fits in twice `max_region_bytes` is held in
+    memory and filled during the tile pass, then written to the store. Every
+    coarser level is reduced from it. Any levels between `k` and the in-memory level are reduced from
+    the level below, read back from the store.
+
+    Some writes have no in-memory level: when no level is small enough, when
+    tiles don't line up with its cells, or when `levels=[...]` leaves out
+    level `0` or any level above `k`. Every level above `k` is then read back
+    and reduced from the store. To see which level is used, check
+    `pyramid.summary()["ram_level"]`.
 
 ## Coarsening methods
 

@@ -65,6 +65,24 @@ for cps in [1, 4, None]:
     print(f"chunks_per_shard={cps}: {enc['/0']['air']}")
 ```
 
+??? note "How the source affects chunks and shards"
+
+    Shards are sized to line up with the source's own chunks, so that each
+    source chunk is read as few times as possible. How depends on whether the
+    source is backed by Dask:
+
+    - **Not Dask** (for example, a Zarr store opened with `chunks=None`):
+      `chunks_per_shard` is used as given. Coarser levels reuse the level `0`
+      chunk size while they are large enough, so shards line up across levels
+      and one [tile](design.md#write-path) can cover several of them.
+    - **Dask:** `chunks_per_shard` is an upper limit. It is lowered where that
+      lets each shard divide the Dask chunk evenly, which Xarray requires when
+      it writes `as_datatree()`.
+
+    For an 8192 x 8192 `float32` source with 512 x 512 chunks, level `0` has
+    36 shards when opened with `chunks=None` and 256 with Dask. For
+    `Pyramid.write`, prefer `chunks=None`.
+
 ??? note "Custom chunks and shards"
 
     Edit `pyramid.encoding` before writing. Values are tuples in dimension

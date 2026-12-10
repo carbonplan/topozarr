@@ -314,7 +314,7 @@ def recommend_encoding(
 ) -> dict[str, dict[str, tuple[int, ...]]]:
     """Recommended ``chunks`` / ``shards`` for writing ``ds`` as a flat group.
 
-    Same heuristic `create_pyramid` applies per level, exposed for
+    Same heuristic `create_pyramid` applies to level 0, exposed for
     single-resolution datasets. Pass the result straight to
     ``ds.to_zarr(..., encoding=...)``. No CRS is required — the encoding
     depends only on shape and dtype.
@@ -372,7 +372,7 @@ def recommend_encoding(
         up) until a shard does, so the snippet above writes a dask source as
         is. A source chunk too small to divide into a chunk of usable size is
         the exception: the recommendation keeps a read-aligned shard there, and
-        such a write still needs a rechunk or ``safe_chunks=False``.
+        such a write still needs a rechunk or ``align_chunks=True``.
     """
     if chunks_per_shard is not None:
         validate_chunks_per_shard(chunks_per_shard)
