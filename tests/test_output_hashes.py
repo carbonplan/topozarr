@@ -149,6 +149,7 @@ CASES["mean-f4-nd"] = lambda w: _full(_ds("f4", {"t": 2, "band": 3}), w)
 CASES["mode-u1-nd"] = lambda w: _full(_ds("u1", {"band": 3}), w, method="mode")
 CASES["mean-cf-packed"] = lambda w: _full(_cf_packed(), w)
 CASES["mean-multi-var"] = _multi
+# pinned after 0.4.2: both keep the level groups' coordinates attribute (#66)
 CASES["append"] = _appended
 CASES["region"] = _region
 # pinned after 0.4.2: non-dask sources keep chunks_per_shard

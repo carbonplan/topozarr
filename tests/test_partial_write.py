@@ -6,6 +6,7 @@ import pytest
 import xarray as xr
 import xproj  # noqa: F401 - registers .proj accessor
 import zarr
+from pyproj import CRS
 from zarr.storage import MemoryStore
 
 from topozarr.coarsen import create_pyramid
@@ -273,3 +274,206 @@ def test_failed_append_is_undone(coord, write_kw, fail_at):
         assert v.shape[0] == NT
         assert np.isnan(v[7:, :, v.shape[2] // 2 :]).all()
         assert np.isfinite(v[7:, v.shape[1] // 2 :, : v.shape[2] // 2]).all()
+
+
+def _no_count() -> xr.Dataset:
+    # without a side data variable, spatial_ref is listed on the level group
+    return _source().drop_vars("count")
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [{"append_dim": "t"}, {"region": {"t": slice(17, NT)}}],
+    ids=["append", "region"],
+)
+def test_partial_write_keeps_group_attrs(kw):
+    ds = _no_count().assign_attrs(title="first")
+    store = MemoryStore()
+    first = ds.isel(t=slice(0, 17)) if "append_dim" in kw else ds
+    create_pyramid(first, **KW).write(store)
+    before = [dict(zarr.open_group(store)[lvl].attrs) for lvl in "012"]
+    assert all(a["coordinates"] == "spatial_ref" for a in before)
+    new = ds.isel(t=slice(17, NT)).drop_attrs(deep=False)
+    create_pyramid(new, **KW).write(store, mode="a", **kw)
+    assert [dict(zarr.open_group(store)[lvl].attrs) for lvl in "012"] == before
+
+
+@pytest.mark.filterwarnings("ignore:Consolidated metadata")
+def test_append_to_consolidated_store():
+    ds = _source()
+    full, part = MemoryStore(), MemoryStore()
+    create_pyramid(ds, **KW).write(full)
+    create_pyramid(ds.isel(t=slice(0, 7)), **KW).write(part)
+    zarr.consolidate_metadata(part)
+    for sl in (slice(7, 10), slice(10, NT)):
+        create_pyramid(ds.isel(t=sl), **KW).write(part, mode="a", append_dim="t")
+        # a reader using the default must not see the old length
+        assert zarr.open_group(part, mode="r")["0/v"].shape[0] == sl.stop
+    _assert_same(full, part)
+
+
+def _rejects_append(store: MemoryStore, new: xr.Dataset, match: str) -> None:
+    before = dict(store._store_dict)
+    with pytest.raises(ValueError, match=match):
+        create_pyramid(new, **KW).write(store, mode="a", append_dim="t")
+    assert store._store_dict == before
+
+
+@pytest.mark.filterwarnings("ignore:Times can't be serialized")
+@pytest.mark.parametrize("cftime", [False, True])
+def test_append_times_must_fit_stored_units(cftime):
+    if cftime:
+        pytest.importorskip("cftime")
+        hours = xr.date_range(
+            "2020-01-01", periods=3, freq="h", calendar="noleap", use_cftime=True
+        )
+    else:
+        hours = pd.date_range("2020-01-01", periods=3, freq="h")
+    ds = _source().isel(t=slice(0, 3)).assign_coords(t=hours)
+    first, rest = ds.isel(t=slice(0, 1)), ds.isel(t=slice(1, 3))
+
+    # one midnight step is stored as "days since", which cannot hold 01:00
+    store = MemoryStore()
+    create_pyramid(first, **KW).write(store)
+    _rejects_append(store, rest, "do not fit the store's units")
+
+    for encoding in (
+        {"units": "hours since 2020-01-01"},
+        {"units": "days since 2020-01-01", "dtype": "float64"},
+    ):
+        first["t"].encoding = encoding
+        store = MemoryStore()
+        create_pyramid(first, **KW).write(store)
+        create_pyramid(rest, **KW).write(store, mode="a", append_dim="t")
+        got = xr.open_zarr(store, group="0", consolidated=False)["t"].values
+        off = np.abs((got - ds["t"].values).astype("m8[us]"))
+        assert (off <= np.timedelta64(1, "ms")).all()
+
+
+@pytest.mark.parametrize("name", ["v2", "count", "t"])
+def test_append_needs_the_same_variables(name):
+    ds = _source()
+    ds["v2"] = ds["v"]
+    first, rest = ds.isel(t=slice(0, 17)), ds.isel(t=slice(17, NT))
+    for a, b in ((first, rest.drop_vars(name)), (first.drop_vars(name), rest)):
+        store = MemoryStore()
+        create_pyramid(a, **KW).write(store)
+        _rejects_append(store, b, "variables along 't' differ")
+
+
+def test_region_may_rewrite_some_variables():
+    ds = _source()
+    ds["v2"] = ds["v"]
+    store = MemoryStore()
+    create_pyramid(ds, **KW).write(store)
+    kw = {"mode": "a", "region": {"t": slice(17, NT)}}
+    new = ds.isel(t=slice(17, NT))
+    create_pyramid((new[["v"]] + 1), **KW).write(store, **kw)
+    got = xr.open_zarr(store, group="0", consolidated=False)
+    np.testing.assert_array_equal(got["v"][17:], new["v"] + 1)
+    np.testing.assert_array_equal(got["v2"], ds["v2"])
+
+    before = dict(store._store_dict)
+    with pytest.raises(ValueError, match="variables along 't' differ"):
+        create_pyramid(new.assign(extra=new["count"]), **KW).write(store, **kw)
+    assert store._store_dict == before
+
+
+def test_append_checks_crs_and_grid():
+    ds = _source()
+    store = MemoryStore()
+    create_pyramid(ds.isel(t=slice(0, 17)), **KW).write(store)
+    new = ds.isel(t=slice(17, NT))
+    bare = new.drop_vars("spatial_ref")
+
+    _rejects_append(store, bare.proj.assign_crs(spatial_ref="EPSG:3857"), "CRS differs")
+    _rejects_append(store, new.assign_coords(x=new["x"] + 0.5), "grid differs")
+    _rejects_append(store, new.assign_coords(y=new["y"].values[::-1]), "grid differs")
+
+    # same CRS and grid, spelled differently: the store keeps its spelling
+    wkt = CRS.from_epsg(4326).to_wkt()
+    same = bare.assign_coords(x=bare["x"].astype("f4") + 1e-4)
+    create_pyramid(same.proj.assign_crs(spatial_ref=wkt), **KW).write(
+        store, mode="a", append_dim="t"
+    )
+    assert zarr.open_array(store, path="0/v").shape[0] == NT
+    root = zarr.open_group(store)
+    assert {g.attrs["proj:code"] for g in (root, root["1"])} == {"EPSG:4326"}
+
+
+def test_append_accepts_rounded_coords_on_a_wide_grid():
+    nx = 43200  # 30 arc seconds: rounding is far below a pixel, but adds up
+    x = -180 + (np.arange(nx) + 0.5) / 120
+    ds = xr.Dataset(
+        {"v": (("t", "y", "x"), np.ones((2, 8, nx), "f4"))},
+        coords={"t": [0, 1], "y": np.arange(8) / 120, "x": x},
+    ).proj.assign_crs(spatial_ref="EPSG:4326")
+    store = MemoryStore()
+    create_pyramid(ds.isel(t=[0]), levels=2).write(store)
+    new = ds.isel(t=[1])
+    drifted = new.assign_coords(x=-180 + (np.arange(nx) + 0.5) / 120 * (1 + 1e-6))
+    with pytest.raises(ValueError, match="last 'x'"):
+        create_pyramid(drifted, levels=2).write(store, mode="a", append_dim="t")
+    create_pyramid(new.assign_coords(x=x.round(8)), levels=2).write(
+        store, mode="a", append_dim="t"
+    )
+    assert zarr.open_array(store, path="0/v").shape[0] == 2
+
+
+def test_failed_side_write_keeps_group_attrs():
+    class Flaky(MemoryStore):
+        fail = False
+
+        async def set(self, key, value):
+            if self.fail and key.startswith("1/t/c"):
+                raise OSError("injected")
+            return await super().set(key, value)
+
+    ds = _no_count()
+    store = Flaky()
+    create_pyramid(ds.isel(t=slice(0, 17)), **KW).write(store)
+    before = dict(zarr.open_group(store)["1"].attrs)
+    store.fail = True
+    with pytest.raises(OSError, match="injected"):
+        create_pyramid(ds.isel(t=slice(17, NT)), **KW).write(
+            store, mode="a", append_dim="t"
+        )
+    assert dict(zarr.open_group(store)["1"].attrs) == before
+
+
+@pytest.mark.filterwarnings("ignore:saving variable")
+@pytest.mark.parametrize(
+    ("first", "new", "fits"),
+    [
+        (np.arange(2), [0.5, 1.5], False),
+        (np.arange(2, dtype="i1"), [300, 301], False),
+        (np.arange(2, dtype="i1"), [3.0, 4.0], True),
+        (np.arange(2, dtype="f4"), [0.1, 0.2], True),
+        (np.array(["a", "b"], dtype=object), np.array(["c", "d"], dtype=object), True),
+    ],
+)
+def test_append_side_values_must_fit_stored_dtype(first, new, fits):
+    ds = _source().isel(t=slice(0, 4)).drop_vars("count")
+    attrs = {"units": "1"}  # strings with units are not times
+    old = ds.isel(t=slice(0, 2)).assign(side=("t", first, attrs))
+    rest = ds.isel(t=slice(2, 4)).assign(side=("t", np.asarray(new), attrs))
+    store = MemoryStore()
+    create_pyramid(old, **KW).write(store)
+    if not fits:
+        _rejects_append(store, rest, "do not fit the store's dtype")
+        return
+    create_pyramid(rest, **KW).write(store, mode="a", append_dim="t")
+    got = xr.open_zarr(store, group="0", consolidated=False)["side"].values[2:]
+    assert list(got) == list(np.asarray(new).astype(first.dtype))
+
+
+@pytest.mark.parametrize("decoded", [True, False])
+def test_append_side_fill_values_fit(decoded):
+    ds = _source().isel(t=slice(0, 4)).drop_vars("count")
+    raw = np.array([1, 255, 2, 255], dtype="u1")
+    ds["side"] = ("t", np.where(raw == 255, np.nan, raw) if decoded else raw)
+    ds["side"].encoding = {"_FillValue": np.uint8(255), "dtype": "u1"}
+    store = MemoryStore()
+    create_pyramid(ds.isel(t=slice(0, 2)), **KW).write(store)
+    create_pyramid(ds.isel(t=slice(2, 4)), **KW).write(store, mode="a", append_dim="t")
+    np.testing.assert_array_equal(zarr.open_array(store, path="0/side")[:], raw)

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- Appending twice to a store with consolidated metadata overwrote the first
+  append. `write` now ignores consolidated metadata and drops it; run
+  `zarr.consolidate_metadata` again afterwards if you use it.
+- `append_dim` and `region` keep the attributes of each level group, such as
+  `coordinates` (#66), and the store's spelling of the CRS.
+- `append_dim` and `region` now raise, before writing anything, where they used
+  to leave wrong or unreadable data: times that do not fit the store's units,
+  numbers that do not fit its integer dtype, a different CRS or x/y grid, and
+  variables along the dimension that are missing from the store or, for an
+  append, from the source.
+
 ### Changed
 
 - An append that fails partway is undone, so it can be retried. Before, the
