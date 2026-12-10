@@ -1240,3 +1240,92 @@ def test_masked_integer_source_has_one_missing_marker():
 def test_levels_rejects_bool(create_dataset):
     with pytest.raises(ValueError, match="levels must be a positive int"):
         create_pyramid(create_dataset(), levels=True)
+
+
+def test_ram_level_needs_every_level_above_the_tile_pass(create_dataset):
+    pyramid = create_pyramid(
+        create_dataset(nx=300, ny=260), levels=4, target_chunk_bytes=4096
+    )
+    plan = pyramid.summary(max_workers=4)
+    assert plan["ram_level"] == plan["tile_k"] + 1
+    # level 3 kept from the store: nothing above the tile pass may come from RAM
+    assert pyramid.summary(max_workers=4, levels=[0, 1, 2])["ram_level"] is None
+    # a level too big for the budget is read back from the store instead
+    assert pyramid.summary(max_workers=4, max_region_bytes=1)["ram_level"] is None
+
+
+def test_failed_write_leaves_no_uploads_in_flight(create_dataset):
+    import asyncio
+    import time
+
+    from zarr.storage import MemoryStore
+
+    class Flaky(MemoryStore):
+        sets = 0
+        late: list[str] = []
+        returned = False
+
+        async def set(self, key, value):
+            await asyncio.sleep(0.01)
+            if Flaky.returned:
+                Flaky.late.append(key)
+            if "/c/" in key:
+                Flaky.sets += 1
+                if Flaky.sets == 20:
+                    raise OSError("injected")
+            return await super().set(key, value)
+
+    pyramid = create_pyramid(
+        create_dataset(nx=2000, ny=2000), levels=3, target_chunk_bytes=8192
+    )
+    with pytest.raises(OSError, match="injected"):
+        pyramid.write(Flaky(), max_workers=4)
+    Flaky.returned = True
+    time.sleep(0.3)
+    assert Flaky.late == []
+
+
+def test_uploads_in_flight_are_bounded(create_dataset):
+    import asyncio
+
+    from zarr.storage import MemoryStore
+
+    from topozarr.engine import MAX_UPLOADS_PER_WORKER
+
+    class Slow(MemoryStore):
+        now = peak = 0
+
+        async def set(self, key, value):
+            if "/elevation/c/" not in key:
+                return await super().set(key, value)
+            Slow.now += 1
+            Slow.peak = max(Slow.peak, Slow.now)
+            await asyncio.sleep(0.05)
+            Slow.now -= 1
+            return await super().set(key, value)
+
+    pyramid = create_pyramid(
+        create_dataset(nx=2000, ny=2000), levels=3, target_chunk_bytes=65536
+    )
+    pyramid.write(Slow(), max_workers=2)
+    # more than one per worker: uploads overlap; never past the limit
+    assert 2 < Slow.peak <= 2 * MAX_UPLOADS_PER_WORKER
+
+
+def test_configured_codec_pipeline_is_used(create_dataset):
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+    from zarr.registry import register_pipeline
+    from zarr.storage import MemoryStore
+
+    class Custom(BatchedCodecPipeline):
+        writes = 0
+
+        async def write(self, batch_info, value, *args, **kwargs):
+            Custom.writes += len(value.shape) == 2
+            return await super().write(batch_info, value, *args, **kwargs)
+
+    register_pipeline(Custom)
+    path = f"{Custom.__module__}.{Custom.__qualname__}"
+    with zarr.config.set({"codec_pipeline.path": path}):
+        create_pyramid(create_dataset(), levels=2).write(MemoryStore())
+    assert Custom.writes > 0

@@ -179,7 +179,8 @@ def test_snap_chunk_falls_back_to_multiple_when_no_divisor_fits():
     assert 128 % (chunk * cps) != 0
 
 
-def test_pyramid_level0_chunks_snap_to_source(create_dataset):
+@pytest.mark.parametrize("dask", [False, True])
+def test_pyramid_level0_chunks_snap_to_source(create_dataset, dask):
     import xarray as xr
     import zarr
 
@@ -190,7 +191,9 @@ def test_pyramid_level0_chunks_snap_to_source(create_dataset):
     ds.to_zarr(
         store, consolidated=False, encoding={"elevation": {"chunks": (1000, 1000)}}
     )
-    lazy = xr.open_dataset(store, engine="zarr", chunks=None, consolidated=False)
+    lazy = xr.open_dataset(
+        store, engine="zarr", chunks={} if dask else None, consolidated=False
+    )
     lazy = lazy.proj.assign_crs(spatial_ref="EPSG:4326")
 
     pyramid = create_pyramid(lazy, levels=2)
@@ -198,13 +201,33 @@ def test_pyramid_level0_chunks_snap_to_source(create_dataset):
     # level-0 shard nests with the 1000-px source chunks
     for shard in enc0["shards"]:
         assert 1000 % shard == 0 or shard % 1000 == 0
-    # level 1 has no source chunking to sniff -- its template is an unchunked
-    # placeholder -- so the 1000-px blocks are carried down by the cumulative
-    # factor instead, and its shard nests with the 500-px blocks it will see
     enc1 = pyramid.encoding["/1"]["elevation"]
-    assert enc1["chunks"][0] != calculate_chunk_size(1000, get_ideal_dim(4, 512 * 1024))
-    for shard in enc1["shards"]:
-        assert 500 % shard == 0
+    if dask:
+        # level 1 has no source chunking to sniff -- its template is an
+        # unchunked placeholder -- so the 1000-px blocks are carried down by the
+        # cumulative factor, and its shard nests with the 500-px blocks a dask
+        # write of it will see
+        assert enc1["chunks"][0] != calculate_chunk_size(
+            1000, get_ideal_dim(4, 512 * 1024)
+        )
+        for shard in enc1["shards"]:
+            assert 500 % shard == 0
+    else:
+        # only level 0 reads the source; level 1 reuses its chunk so level-1
+        # shards nest with level-0 shards and one tile pass covers both
+        assert enc1["chunks"] == enc0["chunks"]
+        for s0, s1 in zip(enc0["shards"], enc1["shards"]):
+            assert (2 * s1) % s0 == 0
+
+
+def test_non_dask_snap_keeps_chunks_per_shard():
+    # 512-px source chunks (Meta CHM): flexing would give one chunk per shard;
+    # without dask the shard is a multiple of the source chunk instead
+    assert snap_chunk_to_source(65536, 724, 512, 4) == (512, 1)
+    assert snap_chunk_to_source(65536, 724, 512, 4, flex=False) == (768, 4)
+    # where a dividing shard exists at the requested chunks_per_shard, both agree
+    assert snap_chunk_to_source(20000, 362, 3600, 4, flex=False) == (300, 4)
+    assert snap_chunk_to_source(20000, 362, 3600, 4) == (300, 4)
 
 
 def test_fill_nonspatial_spends_leftover_budget():
@@ -413,3 +436,17 @@ def test_recommend_encoding_chunks_coords(create_dataset):
 
     enc = recommend_encoding(create_dataset(nx=2000, ny=2000), target_chunk_bytes=8192)
     assert enc["x"] == {"chunks": (1000,)}
+
+
+def test_coarser_levels_reuse_level0_chunk_without_source_chunks(create_dataset):
+    from topozarr.coarsen import create_pyramid
+
+    # 2300 px is not a power of 2, so each level's own heuristic would pick a
+    # different chunk (329 at level 0, 288 at level 1) and the shard grids
+    # would not nest
+    pyramid = create_pyramid(
+        create_dataset(nx=2300, ny=2300), levels=3, chunks_per_shard=2
+    )
+    enc0, enc1 = (pyramid.encoding[f"/{i}"]["elevation"] for i in (0, 1))
+    assert enc1["chunks"] == enc0["chunks"]
+    assert pyramid.summary(max_workers=1)["tile_k"] >= 1

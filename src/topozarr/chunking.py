@@ -122,6 +122,8 @@ def snap_chunk_to_source(
     ideal_chunk: int,
     src_chunk: int,
     chunks_per_shard: int | None,
+    *,
+    flex: bool = True,
 ) -> tuple[int, int] | None:
     """Chunk size near ``ideal_chunk``, with the chunks-per-shard it needs, whose
     shard nests with ``src_chunk`` so copy regions cover whole source chunks.
@@ -138,6 +140,11 @@ def snap_chunk_to_source(
     at any of them. That still reads each source chunk once, but a dask write
     of it needs ``safe_chunks=False``.
 
+    With ``flex=False`` (a non-dask source, so no ``safe_chunks`` to satisfy)
+    ``chunks_per_shard`` is kept and the shard is the divisor or multiple of
+    ``src_chunk`` whose chunk is nearest ``ideal_chunk``: flexing down to one
+    chunk per shard multiplies the object count, which dominates remote writes.
+
     Returns ``(chunk, chunks_per_shard)``, or None when no candidate chunk lies
     within [ideal/2, ideal*2] and >= 128 (caller falls back to the plain
     heuristic).
@@ -150,6 +157,12 @@ def snap_chunk_to_source(
         return None
     max_cps = chunks_per_shard or 1
     divisors = _divisors(src_chunk)
+    ideal_shard = ideal_chunk * max_cps
+    max_mult = max(1, (2 * ideal_shard) // src_chunk + 1)
+    multiples = {src_chunk * m for m in range(1, max_mult + 1)}
+    if not flex:
+        chunk = _best_chunk(divisors | multiples, max_cps, ideal_chunk)
+        return None if chunk is None else (chunk, max_cps)
 
     # dask-safe: shard divides src_chunk. Largest cps first, so an explicit
     # chunks_per_shard is honored whenever it can be.
@@ -162,9 +175,6 @@ def snap_chunk_to_source(
 
     # read-aligned only: shard is a multiple of src_chunk, up to the first one
     # past 2x the ideal shard (anything larger cannot yield a chunk in band)
-    ideal_shard = ideal_chunk * max_cps
-    max_mult = max(1, (2 * ideal_shard) // src_chunk + 1)
-    multiples = {src_chunk * m for m in range(1, max_mult + 1)}
     chunk = _best_chunk(multiples, max_cps, ideal_chunk)
     return None if chunk is None else (chunk, max_cps)
 

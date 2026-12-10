@@ -4,7 +4,7 @@ import importlib.util
 import math
 import numbers
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -21,6 +21,7 @@ from topozarr_core import DTYPES, METHODS, pack
 from .chunking import source_chunks
 from .engine import (
     DEFAULT_MAX_REGION_BYTES,
+    DEFAULT_PIPELINE,
     REGION_MEM_FACTOR,
     Region,
     RegionTimer,
@@ -28,6 +29,8 @@ from .engine import (
     count_regions,
     default_max_workers,
     downsample_level,
+    reduce_region,
+    write_block,
     write_tiles,
 )
 from .metadata import level_group_attrs, strip_geozarr_attrs
@@ -56,7 +59,6 @@ def validate_method(method: str) -> None:
 
 
 ZARRS_PIPELINE = "zarrs.ZarrsCodecPipeline"
-DEFAULT_PIPELINE = "zarr.core.codec_pipeline.BatchedCodecPipeline"
 
 
 def _codec_pipeline(store: Any) -> AbstractContextManager[Any]:
@@ -335,6 +337,42 @@ class Pyramid:
                 return k, tiles
         return 0, {n: self._tile_shape(n, 0, max_region_bytes) for n in coarsened_vars}
 
+    def _ram_bytes(self, lvl: int, names: Iterable[str]) -> int:
+        """Bytes to hold the written part of one level in memory."""
+        return sum(
+            math.prod(b.stop - b.start for b in self._box(lvl, n))
+            * self.level_templates[lvl][n].dtype.itemsize
+            for n in names
+        )
+
+    def _ram_level(
+        self,
+        tile_k: int,
+        tiles: dict[str, tuple[int, ...]],
+        write_levels: list[int],
+        max_region_bytes: int,
+    ) -> int | None:
+        """First level above ``tile_k`` whose arrays fit twice
+        ``max_region_bytes`` and that every tile reduces into without its
+        windows crossing a tile edge; None when no such level exists or a
+        level above ``tile_k`` is not being written."""
+        if tile_k < 0 or not set(range(tile_k + 1, self.levels)) <= set(write_levels):
+            return None
+        for m in range(tile_k + 1, self.levels):
+            aligned = all(
+                t % math.prod(f) == 0 or t >= b.stop - b.start
+                for n, tile in tiles.items()
+                for t, f, b in zip(
+                    tile,
+                    zip(*(self._stride(j, n) for j in range(1, m + 1))),
+                    self._box(0, n),
+                )
+            )
+            # one level held next to the workers' tiles, not per worker
+            if self._ram_bytes(m, tiles) <= 2 * max_region_bytes and aligned:
+                return m
+        return None
+
     def _write_levels(self, levels: list[int] | None) -> list[int]:
         """Validated, sorted levels to write; all levels when ``None``."""
         if levels is not None:
@@ -373,8 +411,10 @@ class Pyramid:
             (the tile pass at ``k``, which also writes levels below it, and
             every level above ``k``) add ``workers``, ``region_shapes``,
             ``regions`` and ``est_peak_bytes``, roughly
-            ``workers * 5 * region_bytes``. ``k`` is -1 when level 0 is
-            not written.
+            ``workers * 5 * region_bytes`` plus the in-memory level. ``k`` is
+            -1 when level 0 is not written. ``ram_level`` is the first level above ``k`` built
+            in memory (the tile pass reduces into it, and every coarser level
+            is reduced from it, so none is read back from the store), or None.
         """
         if max_workers is not None and max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
@@ -383,6 +423,8 @@ class Pyramid:
         tile_k, tiles = self._tile_plan(
             write_levels, coarsened_vars, max_region_bytes, max_workers
         )
+        ram_level = self._ram_level(tile_k, tiles, write_levels, max_region_bytes)
+        ram_bytes = 0 if ram_level is None else self._ram_bytes(ram_level, tiles)
         out: dict[str, Any] = {}
         for lvl in write_levels:
             arrays = {}
@@ -428,10 +470,11 @@ class Pyramid:
                     workers=workers,
                     region_shapes=shapes,
                     regions=sum(counts),
-                    est_peak_bytes=workers * REGION_MEM_FACTOR * region_bytes,
+                    est_peak_bytes=workers * REGION_MEM_FACTOR * region_bytes
+                    + ram_bytes,
                 )
             out[str(lvl)] = entry
-        return {"tile_k": tile_k, "levels": out}
+        return {"tile_k": tile_k, "ram_level": ram_level, "levels": out}
 
     def write(
         self,
@@ -450,9 +493,12 @@ class Pyramid:
 
         The source is read once, in level-0 tiles sized to cover whole shards
         of levels 0..k; each tile is written to level 0, then reduced and
-        written to levels 1..k by the Rust kernel on a thread pool. Levels
-        above k (whose shards span more than one tile) are block-reduced from
-        the previously written level. Variables are processed in parallel on
+        written to levels 1..k by the Rust kernel on a thread pool. Above k
+        (where shards span more than one tile), the first level small enough
+        to hold in memory (``ram_level`` in ``summary``) is filled during the
+        same pass, and coarser levels are reduced from it. Levels in between,
+        or all above k when there is no such level, are block-reduced from
+        the previous level in the store. Variables are processed in parallel on
         a shared pool. For bounded memory on large stores, open the source
         lazily (e.g. ``xr.open_zarr(store, chunks=None)``).
 
@@ -495,10 +541,11 @@ class Pyramid:
             region: ``{dim: slice(a, b)}`` to overwrite slices ``a:b`` of a
                 non-spatial dim on every level, with ``b - a`` equal to the
                 source length. Same requirements as ``append_dim``, and the
-                stored coordinate over ``a:b`` must equal the source's. On a
-                store without transactions, a failed append/region write
-                leaves the levels out of step: use an Icechunk session and
-                commit only on success.
+                stored coordinate over ``a:b`` must equal the source's. A
+                failed append is undone, so it can be retried; a failed region
+                write leaves ``a:b`` part old, part new until it is rerun. If
+                the process may be killed, use an Icechunk session and commit
+                only on success.
         Examples:
             Write all levels to a local store:
 
@@ -540,14 +587,19 @@ class Pyramid:
                 )
         if append_dim is not None or region is not None:
             plan = self._partial_plan(store, mode, levels, append_dim, region)
-            return plan.write(
-                store,
-                mode="a",
-                max_workers=max_workers,
-                max_region_bytes=max_region_bytes,
-                progress=progress,
-                stats=stats,
-            )
+            try:
+                return plan.write(
+                    store,
+                    mode="a",
+                    max_workers=max_workers,
+                    max_region_bytes=max_region_bytes,
+                    progress=progress,
+                    stats=stats,
+                )
+            except BaseException:
+                if append_dim is not None:
+                    plan._undo_append(store)
+                raise
 
         if mode == "w" and set(write_levels) != set(self.level_templates):
             # mode="w" truncates the store, so a partial write over existing
@@ -569,7 +621,8 @@ class Pyramid:
             max_region_bytes=max_region_bytes,
             max_workers=max_workers,
         )
-        tile_k = plan["tile_k"]
+        tile_k, ram_level = plan["tile_k"], plan["ram_level"]
+        ram: dict[str, np.ndarray] = {}
         passes = {
             int(lvl): entry
             for lvl, entry in plan["levels"].items()
@@ -612,7 +665,8 @@ class Pyramid:
                     f"{self.levels}); create the pyramid with matching settings, "
                     "or pass mode='w' to rebuild the store"
                 )
-        root.attrs.update(self.attrs)
+        # attrs.update rewrites zarr.json once per key: one put instead
+        root.attrs.put({**root.attrs.asdict(), **self.attrs})
         # levels kept from the store (e.g. a virtual level 0) get the CRS too
         for lvl in set(self.level_templates) - write_levels_set:
             if str(lvl) in root:
@@ -625,92 +679,105 @@ class Pyramid:
         timer = None
         # tqdm closes on exit
         with _codec_pipeline(store), nullcontext() if pbar is None else pbar:
+            # level metadata is many small sequential round trips; on remote
+            # stores it dominated small levels, so all levels set up at once
+            with ThreadPoolExecutor(len(write_levels)) as ex:
+                dsts = dict(
+                    zip(
+                        write_levels,
+                        ex.map(
+                            lambda lvl: self._setup_level(root, store, lvl),
+                            write_levels,
+                        ),
+                    )
+                )
             for lvl in write_levels:
                 # the tile pass (levels 0..tile_k) is timed as one level
                 if lvl == 0 or lvl > tile_k:
                     t_level = perf_counter()
                     timer = RegionTimer() if stats else None
-                template = self.level_templates[lvl]
-                # coords + non-spatial vars + level attrs via xarray
-                side = template.drop_vars(coarsened_vars, errors="ignore")
-                p = self._partial
-                if p is None:
-                    level_enc = self.encoding.get(f"/{lvl}", {})
-                    side.to_zarr(
-                        store,
-                        group=str(lvl),
-                        mode="a",
-                        zarr_format=3,
-                        consolidated=False,
-                        encoding={
-                            name: enc
-                            for name, enc in level_enc.items()
-                            if name in side.variables
-                        },
-                    )
-                else:
-                    # vars without the dim stay as stored; xarray keeps the
-                    # store's encoding (and refuses a new one) for the rest.
-                    # Runs before the level's arrays grow, so xarray sees
-                    # consistent dim lengths.
-                    side = side.drop_vars(
-                        [v for v in side.variables if p.dim not in side[v].dims]
-                    )
-                    stop = p.start + template.sizes[p.dim]
-                    if side.variables:
-                        side.to_zarr(
-                            store,
-                            group=str(lvl),
-                            mode="a",
-                            zarr_format=3,
-                            consolidated=False,
-                            append_dim=p.dim if p.append else None,
-                            region=None if p.append else {p.dim: slice(p.start, stop)},
-                        )
-                root[str(lvl)].attrs.update(level_group_attrs(self.attrs, lvl))
                 if not coarsened_vars:
                     continue
-                level_group = cast(zarr.Group, root[str(lvl)])
-
                 if lvl <= tile_k:
                     for name in coarsened_vars:
-                        tile_dsts[name].append(self._dst(level_group, lvl, name))
+                        tile_dsts[name].append(dsts[lvl][name])
                     if lvl < tile_k:
                         continue
 
                 workers = passes[lvl]["workers"]
                 with ThreadPoolExecutor(workers) as ex:
-                    futures = [
-                        future
-                        for name in coarsened_vars
-                        for future in (
-                            write_tiles(
+                    futures = []
+                    for name in coarsened_vars:
+                        fill = _to_python(self.fill_values.get(name))
+                        dst = dsts[lvl][name]
+                        if lvl == tile_k:
+                            if ram_level is not None:
+                                m_dst = dsts[ram_level][name]
+                                # filled, so a tile that never reaches ram
+                                # leaves fill there, not stale memory
+                                ram[name] = np.full(
+                                    [
+                                        b.stop - b.start
+                                        for b in self._box(ram_level, name)
+                                    ],
+                                    m_dst.fill_value,
+                                    dtype=m_dst.dtype,
+                                )
+                            futures += write_tiles(
                                 self.source[name].variable,
                                 tile_dsts[name],
                                 [()]
                                 + [self._stride(j, name) for j in range(1, lvl + 1)],
                                 tile_shape=tiles[name],
                                 method=self.method,
-                                fill_value=_to_python(self.fill_values.get(name)),
+                                fill_value=fill,
                                 executor=ex,
                                 on_region=on_region,
                                 timer=timer,
                                 pack=self.packing.get(name),
                                 box=self._box(0, name),
                                 skip_fill=self._skip_fill,
+                                ram=ram.get(name),
+                                ram_steps=[
+                                    (self._stride(j, name), dsts[j][name].shape)
+                                    for j in range(tile_k + 1, (ram_level or 0) + 1)
+                                ],
+                                ram_box=self._box(ram_level or 0, name),
                             )
-                            if lvl == tile_k
-                            else self._write_var(
-                                root,
-                                level_group,
+                        elif ram_level is not None and lvl >= ram_level:
+                            box = self._box(lvl, name)
+                            if lvl > ram_level:
+                                reduced = reduce_region(
+                                    ram[name],
+                                    self._box(lvl - 1, name),
+                                    self._stride(lvl, name),
+                                    dst.shape,
+                                    self.method,
+                                    fill,
+                                )
+                                assert reduced is not None
+                                ram[name], box = reduced
+                            futures += write_block(
+                                ram[name],
+                                dst,
+                                ex,
+                                box=box,
+                                on_region=on_region,
+                                timer=timer,
+                                skip_fill=self._skip_fill,
+                            )
+                        else:
+                            futures += self._write_var(
+                                dsts[lvl - 1][name]
+                                if lvl - 1 in dsts
+                                else cast(zarr.Array, root[f"{lvl - 1}/{name}"]),
+                                dst,
                                 lvl,
                                 name,
                                 executor=ex,
                                 on_region=on_region,
                                 timer=timer,
                             )
-                        )
-                    ]
                     try:
                         for future in futures:
                             future.result()
@@ -729,10 +796,59 @@ class Pyramid:
                     }
         return all_stats if stats else None
 
+    def _setup_level(
+        self, root: zarr.Group, store: Any, lvl: int
+    ) -> dict[str, zarr.Array]:
+        """Write level ``lvl``'s coords, non-spatial vars and attrs; return its
+        coarsened arrays, created (or grown, for an append) and ready to fill."""
+        coarsened_vars = self._coarsened_vars()
+        template = self.level_templates[lvl]
+        # coords + non-spatial vars + level attrs via xarray
+        side = template.drop_vars(coarsened_vars, errors="ignore")
+        p = self._partial
+        if p is None:
+            level_enc = self.encoding.get(f"/{lvl}", {})
+            side.to_zarr(
+                store,
+                group=str(lvl),
+                mode="a",
+                zarr_format=3,
+                consolidated=False,
+                encoding={
+                    name: enc
+                    for name, enc in level_enc.items()
+                    if name in side.variables
+                },
+            )
+        else:
+            # vars without the dim stay as stored; xarray keeps the
+            # store's encoding (and refuses a new one) for the rest.
+            # Runs before the level's arrays grow, so xarray sees
+            # consistent dim lengths.
+            side = side.drop_vars(
+                [v for v in side.variables if p.dim not in side[v].dims]
+            )
+            stop = p.start + template.sizes[p.dim]
+            if side.variables:
+                side.to_zarr(
+                    store,
+                    group=str(lvl),
+                    mode="a",
+                    zarr_format=3,
+                    consolidated=False,
+                    append_dim=p.dim if p.append else None,
+                    region=None if p.append else {p.dim: slice(p.start, stop)},
+                )
+        level_group = cast(zarr.Group, root[str(lvl)])
+        level_group.attrs.put(
+            {**level_group.attrs.asdict(), **level_group_attrs(self.attrs, lvl)}
+        )
+        return {name: self._dst(level_group, lvl, name) for name in coarsened_vars}
+
     def _write_var(
         self,
-        root: zarr.Group,
-        level_group: zarr.Group,
+        src: zarr.Array,
+        dst: zarr.Array,
         lvl: int,
         name: str,
         *,
@@ -740,10 +856,10 @@ class Pyramid:
         on_region: Callable[[], None] | None,
         timer: RegionTimer | None = None,
     ) -> list[Future[None]]:
-        """Block-reduce level ``lvl - 1`` of ``name`` into level ``lvl``."""
+        """Block-reduce level ``lvl - 1`` of ``name`` (``src``) into ``dst``."""
         return downsample_level(
-            cast(zarr.Array, root[f"{lvl - 1}/{name}"]),
-            self._dst(level_group, lvl, name),
+            src,
+            dst,
             stride=self._stride(lvl, name),
             method=self.method,
             fill_value=_to_python(self.fill_values.get(name)),
@@ -769,6 +885,33 @@ class Pyramid:
             box = self._box(lvl, name)
             arr.resize(tuple(max(n, b.stop) for n, b in zip(arr.shape, box)))
         return arr
+
+    def _undo_append(self, store: Any) -> None:
+        """Cut every array a failed append grew back to its old length. All
+        levels grow before any data is written, so otherwise their lengths
+        agree and a retry would append past a gap."""
+        p = self._partial
+        assert p is not None
+        root = zarr.open_group(store, mode="r+", zarr_format=3)
+        for lvl, template in self.level_templates.items():
+            for name, var in template.variables.items():
+                path = f"{lvl}/{name}"
+                if p.dim not in var.dims or path not in root:
+                    continue
+                arr = cast(zarr.Array, root[path])
+                axis = var.dims.index(p.dim)
+                n = arr.shape[axis]
+                if n <= p.start:
+                    continue
+                # resize drops whole shards only: clear the one the old end
+                # falls in, or a retry that skips all-fill blocks would expose it
+                step = (arr.shards or arr.chunks)[axis]
+                edge = min(n, math.ceil(p.start / step) * step)
+                if edge > p.start:
+                    arr[(slice(None),) * axis + (slice(p.start, edge),)] = (
+                        arr.fill_value
+                    )
+                arr.resize((*arr.shape[:axis], p.start, *arr.shape[axis + 1 :]))
 
     def _partial_plan(
         self,
