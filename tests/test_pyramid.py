@@ -1283,3 +1283,49 @@ def test_failed_write_leaves_no_uploads_in_flight(create_dataset):
     Flaky.returned = True
     time.sleep(0.3)
     assert Flaky.late == []
+
+
+def test_uploads_in_flight_are_bounded(create_dataset):
+    import asyncio
+
+    from zarr.storage import MemoryStore
+
+    from topozarr.engine import MAX_UPLOADS_PER_WORKER
+
+    class Slow(MemoryStore):
+        now = peak = 0
+
+        async def set(self, key, value):
+            if "/elevation/c/" not in key:
+                return await super().set(key, value)
+            Slow.now += 1
+            Slow.peak = max(Slow.peak, Slow.now)
+            await asyncio.sleep(0.05)
+            Slow.now -= 1
+            return await super().set(key, value)
+
+    pyramid = create_pyramid(
+        create_dataset(nx=2000, ny=2000), levels=3, target_chunk_bytes=65536
+    )
+    pyramid.write(Slow(), max_workers=2)
+    # more than one per worker: uploads overlap; never past the limit
+    assert 2 < Slow.peak <= 2 * MAX_UPLOADS_PER_WORKER
+
+
+def test_configured_codec_pipeline_is_used(create_dataset):
+    from zarr.core.codec_pipeline import BatchedCodecPipeline
+    from zarr.registry import register_pipeline
+    from zarr.storage import MemoryStore
+
+    class Custom(BatchedCodecPipeline):
+        writes = 0
+
+        async def write(self, batch_info, value, *args, **kwargs):
+            Custom.writes += len(value.shape) == 2
+            return await super().write(batch_info, value, *args, **kwargs)
+
+    register_pipeline(Custom)
+    path = f"{Custom.__module__}.{Custom.__qualname__}"
+    with zarr.config.set({"codec_pipeline.path": path}):
+        create_pyramid(create_dataset(), levels=2).write(MemoryStore())
+    assert Custom.writes > 0

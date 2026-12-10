@@ -144,7 +144,7 @@ create_pyramid(ds.isel(time=slice(-1, None)), **kw).write(
 )
 ```
 
-Both need `mode="a"`. The store must hold every level, and its arrays must match the new pyramid in everything except their length along the dimension. The store keeps its own chunks and shards. Before writing, `region` checks that the stored coordinate values match the source, and `append_dim` checks that the new values all come after the stored ones. Coarse levels often have shards that span many time steps, so each append also rewrites the shards it touches. On a plain Zarr store, a write that fails partway leaves the levels out of step, and the checks above then refuse a retry; rebuild the store with `mode="w"` to recover. With Icechunk, commit only after `write` returns.
+Both need `mode="a"`. The store must hold every level, and its arrays must match the new pyramid in everything except their length along the dimension. The store keeps its own chunks and shards. Before writing, `region` checks that the stored coordinate values match the source, and `append_dim` checks that the new values all come after the stored ones. Coarse levels often have shards that span many time steps, so each append also rewrites the shards it touches. If an append fails partway, `write` cuts the arrays back to their old length before raising, so you can retry it. If a `region` write fails, run it again: until then that range holds a mix of old and new values. Neither helps if the process is killed or the store stays unreachable. A plain Zarr store is then left with longer arrays and missing data; rebuild it with `mode="w"`. With Icechunk, commit only after `write` returns.
 
 ## Single-resolution stores
 

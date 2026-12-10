@@ -237,3 +237,39 @@ def test_region_accepts_numpy_ints():
     create_pyramid(ds.isel(t=slice(i, i + 1)), **KW).write(
         store, mode="a", region={"t": slice(i, i + 1)}
     )
+
+
+@pytest.mark.parametrize("write_kw", WRITE_KW)
+@pytest.mark.parametrize("coord", [True, False])
+@pytest.mark.parametrize("fail_at", [1, 12, 20])
+def test_failed_append_is_undone(coord, write_kw, fail_at):
+    class Flaky(MemoryStore):
+        sets: int | None = None  # chunk writes of v left before one fails
+
+        async def set(self, key, value):
+            if self.sets is not None and "/v/c/" in key:
+                self.sets -= 1
+                if self.sets == 0:
+                    raise OSError("injected")
+            return await super().set(key, value)
+
+    ds = _source() if coord else _source().drop_vars("t")
+    # t=7 is mid-shard on the coarse levels
+    first, rest = ds.isel(t=slice(0, 7)), ds.isel(t=slice(7, NT))
+    store = Flaky()
+    create_pyramid(first, **KW).write(store)
+    before = {k: v.to_bytes() for k, v in store._store_dict.items()}
+
+    store.sets = fail_at
+    with pytest.raises(OSError, match="injected"):
+        create_pyramid(rest, **KW).write(store, mode="a", append_dim="t", **write_kw)
+    assert {k: v.to_bytes() for k, v in store._store_dict.items()} == before
+
+    # the retry holds no data where the failed one did
+    rest["v"] = rest["v"].where(rest["x"] < 32)
+    create_pyramid(rest, **KW).write(store, mode="a", append_dim="t", **write_kw)
+    for lvl in ("0", "1", "2"):
+        v = zarr.open_array(store, path=f"{lvl}/v")[:]
+        assert v.shape[0] == NT
+        assert np.isnan(v[7:, :, v.shape[2] // 2 :]).all()
+        assert np.isfinite(v[7:, v.shape[1] // 2 :, : v.shape[2] // 2]).all()

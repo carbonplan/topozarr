@@ -4,11 +4,13 @@
 
 ### Changed
 
+- An append that fails partway is undone, so it can be retried. Before, the
+  store had to be rebuilt.
 - Faster writes to object storage, with byte-identical output. Shards are
   encoded whole and uploaded without blocking the worker, each worker reads
   its next tile while the previous tile uploads, and level metadata is
   written for all levels at once, each group's attributes in one write
-  rather than one per key.
+  rather than one per key. Each worker has at most 4 uploads in flight.
 - The first level above the tile pass that fits twice `max_region_bytes` is
   built in memory, and every coarser level is reduced from it, so none of those
   levels is read back from the store. `Pyramid.summary()` reports it as `ram_level`.

@@ -6,6 +6,7 @@ import asyncio
 import math
 import os
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import product
@@ -31,7 +32,9 @@ try:
     try:
         from zarr.core.indexing import morton_order_iter as morton_order
     except ImportError:  # renamed in zarr 3.4
-        from zarr.core.indexing import morton_order_coords as morton_order
+        from zarr.core.indexing import (
+            morton_order_coords as morton_order,  # ty: ignore[unresolved-import]
+        )
     _FAST_SHARDS = True
 except ImportError:
     _FAST_SHARDS = False
@@ -39,6 +42,12 @@ except ImportError:
 Region = tuple[slice, ...]
 
 DEFAULT_MAX_REGION_BYTES = 256 * 1024 * 1024
+
+DEFAULT_PIPELINE = "zarr.core.codec_pipeline.BatchedCodecPipeline"
+
+# shard uploads a worker may have in flight: enough to overlap reads with writes,
+# few enough that requests sharing a slow link finish within the client timeout
+MAX_UPLOADS_PER_WORKER = 4
 
 # rough peak-memory multiplier per in-flight region: source block, contiguous
 # copy, reduced output, and zarr codec buffers
@@ -118,6 +127,13 @@ def count_regions(region_shape: tuple[int, ...], box: Region) -> int:
     return math.prod(len(g) for g in _grid(region_shape, box))
 
 
+def _local(region: Region, box: Region) -> Region:
+    """``region`` relative to the start of ``box``."""
+    return tuple(
+        slice(r.start - b.start, r.stop - b.start) for r, b in zip(region, box)
+    )
+
+
 def shard_aligned_regions(
     arr: zarr.Array,
     region_shape: tuple[int, ...] | None = None,
@@ -181,12 +197,12 @@ def write_shard(
     skipping zarr-python's async per-chunk pipeline; the bytes are the same
     (pinned by tests/test_output_hashes.py). That store call is not awaited: the
     returned future lets the caller encode the next shard meanwhile, which
-    matters on high-latency stores. Anything else, or a store on the zarrs
-    pipeline (faster: it encodes a shard's chunks in parallel), goes through
-    zarr.
+    matters on high-latency stores. Anything else goes through zarr, as does
+    any codec pipeline but zarr's default: zarrs is faster (it encodes a shard's
+    chunks in parallel), and another one is the user's choice.
     """
-    zarrs_active = zarr.config.get("codec_pipeline.path").startswith("zarrs.")
-    sc = None if zarrs_active else _sharding(dst)
+    default = zarr.config.get("codec_pipeline.path") == DEFAULT_PIPELINE
+    sc: Any = _sharding(dst) if default else None
     shard = dst.shards or ()
     whole = (
         sc is not None
@@ -258,10 +274,10 @@ def write_shard(
 
 
 class _Uploads:
-    """One-region lag on async shard uploads, per worker thread.
+    """Async shard uploads, at most ``MAX_UPLOADS_PER_WORKER`` per worker thread.
 
-    A worker waits for its previous region's uploads only after reading and
-    encoding the next, so on remote stores reads overlap writes. Once every
+    A worker at the limit waits for its oldest upload; below it, it goes on
+    reading and encoding, so on remote stores reads overlap writes. Once every
     region has finished or been cancelled, the uploads left over are waited
     on that same thread, so none lands after a failed write returns; ``done``
     then carries the first upload error, if any.
@@ -269,17 +285,18 @@ class _Uploads:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._prev: dict[int, list[Future[None]]] = {}
+        self._pending: dict[int, deque[Future[None]]] = {}
         self._left = 0
         self.done: Future[None] = Future()
 
-    def swap(self, pending: list[Future[None]]) -> None:
-        tid = threading.get_ident()
+    def add(self, upload: Future[None] | None) -> None:
+        if upload is None:
+            return
         with self._lock:
-            prev = self._prev.get(tid, [])
-            self._prev[tid] = pending
-        for f in prev:
-            f.result()
+            pending = self._pending.setdefault(threading.get_ident(), deque())
+        pending.append(upload)
+        if len(pending) >= MAX_UPLOADS_PER_WORKER:
+            pending.popleft().result()
 
     def submit(
         self, executor: ThreadPoolExecutor, fn: Callable[[Region], None], regions: Any
@@ -297,8 +314,8 @@ class _Uploads:
             self._left -= 1
             if self._left:
                 return
-            rest = [f for v in self._prev.values() for f in v]
-            self._prev.clear()
+            rest = [f for v in self._pending.values() for f in v]
+            self._pending.clear()
         wait(rest)
         err = next((f.exception() for f in rest if f.exception()), None)
         if err is None:
@@ -330,8 +347,8 @@ def _write_regions(
         block = get_block(region)
         t1 = perf_counter()
         skipped = skip_fill and _is_all_fill(block, fill_value)
-        pending = None if skipped else write_shard(dst, region, block)
-        uploads.swap([] if pending is None else [pending])
+        if not skipped:
+            uploads.add(write_shard(dst, region, block))
         if timer is not None:
             timer.add(
                 block_s=t1 - t0,
@@ -423,54 +440,37 @@ def write_tiles(
 
     def one(region: Region) -> None:
         t0 = perf_counter()
-        block = values[
-            tuple(
-                slice(r.start - b.start, r.stop - b.start) for r, b in zip(region, box)
-            )
-        ]
+        block = values[_local(region, box)]
         if not isinstance(values, np.ndarray):
             block = np.ascontiguousarray(block)
         if pack is not None:
             block = pack(block)
         read_s = perf_counter() - t0
         reduce_s = write_s = 0.0
-        pending: list[Future[None] | None] = []
-        try:
-            for j, dst in enumerate(dsts):
-                if j:
-                    t0 = perf_counter()
-                    reduced = reduce_region(
-                        block, region, strides[j], dst.shape, method, fill_value
-                    )
-                    reduce_s += perf_counter() - t0
-                    if reduced is None:
-                        break
-                    block, region = reduced
+        for j, dst in enumerate(dsts):
+            if j:
                 t0 = perf_counter()
-                # write shard by shard so all-fill shards are skipped, as in
-                # _write_regions
-                grid = dst.shards or dst.chunks
-                for sub in grid_regions(grid, region):
-                    local = tuple(
-                        slice(a.start - r.start, a.stop - r.start)
-                        for a, r in zip(sub, region)
-                    )
-                    part = block[local]
-                    if not (skip_fill and _is_all_fill(part, dst.fill_value)):
-                        pending.append(write_shard(dst, sub, part))
-                write_s += perf_counter() - t0
-            else:  # no break: every dst holds part of the tile, so ram may too
-                if ram is not None:
-                    t0 = perf_counter()
-                    to_ram(block, region)
-                    reduce_s += perf_counter() - t0
-        except BaseException:
-            # settle this tile's uploads too, so none lands after the error
-            wait([f for f in pending if f is not None])
-            raise
-        t0 = perf_counter()
-        uploads.swap([f for f in pending if f is not None])
-        write_s += perf_counter() - t0
+                reduced = reduce_region(
+                    block, region, strides[j], dst.shape, method, fill_value
+                )
+                reduce_s += perf_counter() - t0
+                if reduced is None:
+                    break
+                block, region = reduced
+            t0 = perf_counter()
+            # write shard by shard so all-fill shards are skipped, as in
+            # _write_regions
+            grid = dst.shards or dst.chunks
+            for sub in grid_regions(grid, region):
+                part = block[_local(sub, region)]
+                if not (skip_fill and _is_all_fill(part, dst.fill_value)):
+                    uploads.add(write_shard(dst, sub, part))
+            write_s += perf_counter() - t0
+        else:  # no break: every dst holds part of the tile, so ram may too
+            if ram is not None:
+                t0 = perf_counter()
+                to_ram(block, region)
+                reduce_s += perf_counter() - t0
         if timer is not None:
             timer.add(block_s=read_s + reduce_s, reduce_s=reduce_s, write_s=write_s)
         if on_region is not None:
@@ -483,12 +483,7 @@ def write_tiles(
             if reduced is None:
                 return
             block, region = reduced
-        ram[
-            tuple(
-                slice(r.start - b.start, r.stop - b.start)
-                for r, b in zip(region, ram_box)
-            )
-        ] = block
+        ram[_local(region, ram_box)] = block
 
     uploads = _Uploads()
     return uploads.submit(
@@ -558,11 +553,7 @@ def write_block(
     """Write ``block``, the ``box`` part of ``dst`` held in memory, shard by shard."""
     return _write_regions(
         dst,
-        lambda region: block[
-            tuple(
-                slice(r.start - b.start, r.stop - b.start) for r, b in zip(region, box)
-            )
-        ],
+        lambda region: block[_local(region, box)],
         executor,
         on_region=on_region,
         timer=timer,
