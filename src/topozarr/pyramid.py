@@ -16,6 +16,7 @@ import xarray as xr
 import zarr
 import zarr.errors
 import zarr.storage
+from pyproj import CRS
 from topozarr_core import DTYPES, METHODS, pack
 
 from .chunking import source_chunks
@@ -146,6 +147,80 @@ class Packing:
         chunks = source_chunks(da)
         out.encoding = {"chunks": chunks} if chunks is not None else {}
         return out
+
+
+def _check_georeference(
+    root_attrs: dict[str, Any], stored: xr.Dataset, plan: Pyramid
+) -> None:
+    """Raise if the CRS or the x/y grid of a store (its root attrs and level 0)
+    differs from the plan's."""
+    new_crs = plan.attrs["proj:code"]
+    old_crs = root_attrs.get("proj:code", new_crs)
+    # not a string compare: one CRS can be spelled as a code or as WKT
+    if not CRS.from_user_input(old_crs).equals(
+        CRS.from_user_input(new_crs), ignore_axis_order=True
+    ):
+        raise ValueError(f"CRS differs: store {old_crs!r}, source {new_crs!r}")
+    new = plan.attrs["spatial:transform"]
+    old = root_attrs.get("spatial:transform", new)
+    atol = 0.01 * min(abs(new[0]), abs(new[4]))
+    if not np.allclose(old, new, rtol=0, atol=atol):
+        raise ValueError(f"x/y grid differs: transform store {old}, source {new}")
+    # the far edge catches drift over many pixels. Not from spatial:bbox, which
+    # multiplies the rounding of one pixel's width by the pixel count
+    for d in (plan.x_dim, plan.y_dim):
+        if d not in stored.coords:
+            continue
+        end, want = stored[d].values[-1], plan.source[d].values[-1]
+        if abs(float(end) - float(want)) > atol:
+            raise ValueError(f"x/y grid differs: last {d!r} store {end}, source {want}")
+
+
+def _check_values_fit(
+    name: str, new: xr.Variable, stored: xr.Variable, dtype: np.dtype[Any]
+) -> None:
+    """Raise if ``new`` changes when saved the way ``stored`` is, in an array of
+    ``dtype``. xarray switches to finer time units with only a warning while the
+    store keeps its own, and casts floats and wide ints to the stored integers."""
+    encoding = stored.encoding
+    units = encoding.get("units", stored.attrs.get("units"))
+    is_time = new.dtype.kind in "mM" or (
+        new.dtype.kind == "O" and " since " in str(units)  # cftime, not strings
+    )
+    is_int = (
+        new.dtype.kind in "biuf"
+        and dtype.kind in "biu"
+        and not {"scale_factor", "add_offset"} & encoding.keys()  # lossy by design
+    )
+    if not is_int and not (is_time and units):
+        return
+    var = new.copy()
+    var.encoding = dict(encoding)
+    saved = xr.conventions.encode_cf_variable(var, name=name)
+    if is_time:
+        saved.attrs["units"] = units
+    with np.errstate(invalid="ignore"):
+        saved = saved.copy(data=saved.values.astype(dtype))
+    read = xr.conventions.decode_cf_variable(
+        name,
+        saved,
+        # an integer source is undecoded: its fill values are stored as they are
+        mask_and_scale=new.dtype.kind not in "biu",
+        decode_times=is_time,
+        decode_timedelta=is_time,
+    ).values
+    if is_int:
+        if not np.array_equal(read, new.values, equal_nan=True):
+            raise ValueError(f"{name!r} values do not fit the store's dtype {dtype}")
+        return
+    off = np.abs((read - new.values).astype("m8[us]"))
+    if (off > np.timedelta64(1, "ms")).any():
+        raise ValueError(
+            f"{name!r} values do not fit the store's units {units!r}; "
+            f"rebuild the store with finer ones, e.g. "
+            f'source[{name!r}].encoding["units"] = "hours since 1970-01-01" '
+            "before its first write"
+        )
 
 
 @dataclass(frozen=True)
@@ -638,7 +713,9 @@ class Pyramid:
             pbar = _progress_bar(sum(p["regions"] for p in passes.values()))
             on_region = pbar.update
 
-        root = zarr.open_group(store, mode=mode, zarr_format=3)
+        # consolidated metadata may hold old array lengths; the attrs.put below
+        # drops it, so readers don't see them either
+        root = zarr.open_group(store, mode=mode, zarr_format=3, use_consolidated=False)
         for lvl in write_levels:
             if lvl == 0 or (lvl - 1) in write_levels_set:
                 continue
@@ -830,15 +907,21 @@ class Pyramid:
             )
             stop = p.start + template.sizes[p.dim]
             if side.variables:
-                side.to_zarr(
-                    store,
-                    group=str(lvl),
-                    mode="a",
-                    zarr_format=3,
-                    consolidated=False,
-                    append_dim=p.dim if p.append else None,
-                    region=None if p.append else {p.dim: slice(p.start, stop)},
-                )
+                # xarray replaces the group's attrs with those of `side`; put
+                # them back even if it fails, or a retry would not find them
+                stored_attrs = root[str(lvl)].attrs.asdict()
+                try:
+                    side.to_zarr(
+                        store,
+                        group=str(lvl),
+                        mode="a",
+                        zarr_format=3,
+                        consolidated=False,
+                        append_dim=p.dim if p.append else None,
+                        region=None if p.append else {p.dim: slice(p.start, stop)},
+                    )
+                finally:
+                    root[str(lvl)].attrs.put(stored_attrs)
         level_group = cast(zarr.Group, root[str(lvl)])
         level_group.attrs.put(
             {**level_group.attrs.asdict(), **level_group_attrs(self.attrs, lvl)}
@@ -892,7 +975,7 @@ class Pyramid:
         agree and a retry would append past a gap."""
         p = self._partial
         assert p is not None
-        root = zarr.open_group(store, mode="r+", zarr_format=3)
+        root = zarr.open_group(store, mode="r+", zarr_format=3, use_consolidated=False)
         for lvl, template in self.level_templates.items():
             for name, var in template.variables.items():
                 path = f"{lvl}/{name}"
@@ -961,15 +1044,29 @@ class Pyramid:
         if not names:
             raise ValueError(f"no spatial variable has dim {dim!r}")
 
-        root = zarr.open_group(store, mode="r", zarr_format=3)
+        root = zarr.open_group(store, mode="r", zarr_format=3, use_consolidated=False)
         encoding = {k: dict(v) for k, v in self.encoding.items()}
         lengths = set()
         keys = ("scale_factor", "add_offset")
         for lvl, template in self.level_templates.items():
+            if str(lvl) not in root:
+                raise ValueError(f"store has no level {lvl}")
+            in_store = {
+                n
+                for n, a in cast(zarr.Group, root[str(lvl)]).arrays()
+                if dim in (getattr(a.metadata, "dimension_names", None) or ())
+            }
+            in_source = {str(n) for n, v in template.variables.items() if dim in v.dims}
+            missing = sorted(in_source - in_store)
+            # an append must grow them all; a region may rewrite only some
+            extra = sorted(in_store - in_source) if sel is None else []
+            if missing or extra:
+                raise ValueError(
+                    f"variables along {dim!r} differ at level {lvl}: "
+                    f"only in the source {missing}, only in the store {extra}"
+                )
             for name in names:
                 path = f"{lvl}/{name}"
-                if path not in root:
-                    raise ValueError(f"store has no array {path!r}")
                 arr = cast(zarr.Array, root[path])
                 da = template[name]
                 axis = da.dims.index(dim)
@@ -1009,12 +1106,12 @@ class Pyramid:
         if sel is not None and sel.stop > length:
             raise ValueError(f"region {dim}={sel} is past the stored length {length}")
 
+        stored = xr.open_zarr(
+            store, group="0", consolidated=False, zarr_format=3, chunks=None
+        )
+        root_attrs = root.attrs.asdict()
+        _check_georeference(root_attrs, stored, self)
         if dim in self.source.coords:
-            stored = xr.open_zarr(
-                store, group="0", consolidated=False, zarr_format=3, chunks=None
-            )
-            if dim not in stored.coords:
-                raise ValueError(f"store level 0 has no {dim!r} coordinate")
             new = self.source[dim].values
             old = stored[dim].values
             if sel is not None and not np.array_equal(old[sel], new):
@@ -1026,7 +1123,14 @@ class Pyramid:
                     "append only later steps, use region= to rewrite stored ones"
                 )
 
-        plan = replace(self, encoding=encoding)
+        for v, var in self.source.variables.items():
+            if dim in var.dims and v not in names:
+                dtype = cast(zarr.Array, root[f"0/{v}"]).dtype
+                _check_values_fit(str(v), var, stored[v].variable, dtype)
+
+        # the same CRS, but maybe spelled differently: keep the store's spelling
+        crs = {k: root_attrs[k] for k in ("proj:code", "proj:wkt2") if k in root_attrs}
+        plan = replace(self, encoding=encoding, attrs={**self.attrs, **crs})
         plan._partial = _Partial(dim, length if sel is None else sel.start, sel is None)
         return plan
 
