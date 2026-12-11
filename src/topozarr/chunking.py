@@ -138,7 +138,7 @@ def snap_chunk_to_source(
     Falls back to the older rule (a shard that is a whole *multiple* of
     ``src_chunk``, at the requested ``chunks_per_shard``) when no divisor works
     at any of them. That still reads each source chunk once, but a dask write
-    of it needs ``safe_chunks=False``.
+    of it needs ``align_chunks=True``.
 
     With ``flex=False`` (a non-dask source, so no ``safe_chunks`` to satisfy)
     ``chunks_per_shard`` is kept and the shard is the divisor or multiple of

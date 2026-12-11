@@ -41,7 +41,7 @@ Pass `progress=True` to show a [tqdm](https://tqdm.github.io/) progress bar as r
 pyramid.write("pyramid.zarr", progress=True)
 ```
 
-`write` sizes its thread pool from the CPU count and available memory. Pass `max_workers` to override it. To shrink the level `0` tiles, lower `max_region_bytes` (default 256 MB). Peak memory is roughly `max_workers * 5 * max_region_bytes`.
+`write` sizes its thread pool from the CPU count and available memory. Pass `max_workers` to override it. To shrink the level `0` tiles, lower `max_region_bytes` (default 256 MB). Peak memory is roughly `max_workers * 5 * max_region_bytes`, plus up to `2 * max_region_bytes` for the [level held in memory](design.md#write-path).
 
 See [How it works](design.md#write-path) for how tiles are chosen.
 
@@ -74,7 +74,9 @@ for path in pyramid.encoding:
 
 ## Faster local writes
 
-With the `zarrs` extra installed, `write` automatically uses the Rust [zarrs](https://github.com/zarrs/zarrs-python) codec pipeline for local stores. Remote stores keep the zarr-python pipeline until [zarrs-python#139](https://github.com/zarrs/zarrs-python/issues/139) is resolved. To use `zarrs` for remote stores anyway, set it yourself. `write` leaves an explicitly configured pipeline alone:
+With the `zarrs` extra installed, `write` automatically uses the Rust [zarrs](https://github.com/zarrs/zarrs-python) codec pipeline for local stores. Remote stores don't use it until [zarrs-python#139](https://github.com/zarrs/zarrs-python/issues/139) is resolved. For those, `write` encodes whole shards itself and uploads them in the background.
+
+To use `zarrs` for remote stores anyway, set it yourself. `write` leaves an explicitly configured pipeline alone, but it then waits for each upload to finish:
 
 ```python
 import zarr
@@ -85,7 +87,7 @@ zarr.config.set({"codec_pipeline.path": "zarrs.ZarrsCodecPipeline"})
 
 ## Obstore timeouts
 
-The default `obstore` timeouts (5 s to connect, 30 s total) can expire under heavy concurrency. The error shows up as a `GenericError` containing `"Connect, TimedOut"`. Raise the timeouts with `client_options`. For higher S3 throughput, you can also raise `async.concurrency` in `zarr.config`:
+The default `obstore` timeouts (5 s to connect, 30 s total) can expire under heavy concurrency. The error shows up as a `GenericError` containing `"Connect, TimedOut"`. Raise the timeouts with `client_options`:
 
 ```python
 store = ObjectStore(
@@ -95,10 +97,15 @@ store = ObjectStore(
         client_options={"connect_timeout": "30s", "timeout": "120s"},
     )
 )
-zarr.config.set({"async.concurrency": 128})
 ```
 
-If connect timeouts continue on large instances, try lowering `async.concurrency` or passing a smaller `max_workers`.
+If timeouts continue, pass a smaller `max_workers`. Each worker has at most 4 shard uploads in flight, so this also limits the number of uploads.
+
+zarr's `async.concurrency` setting does not limit these uploads. It sets how many chunks zarr fetches at once within a single read, so raising it can speed up reads from a remote Zarr source:
+
+```python
+zarr.config.set({"async.concurrency": 128})
+```
 
 ## Coming from ndpyramid
 

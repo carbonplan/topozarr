@@ -257,7 +257,9 @@ def create_pyramid(
         target_chunk_bytes: Target uncompressed size per chunk (default ~500 KB).
         chunks_per_shard: Number of chunks per shard along each spatial dimension
             (e.g. ``4`` → 4×4 = 16 chunks per shard, ~8 MB). Must be a power
-            of 2 in the range 1–32. Pass ``None`` to disable sharding.
+            of 2 in the range 1–32. Pass ``None`` to disable sharding. An upper
+            bound on a dask-backed source: it is lowered where that makes the
+            shard divide the dask chunk.
 
             This also sets the shard byte budget. Spatial dims are sized
             first; when they cannot use the whole budget (a small raster, or a
