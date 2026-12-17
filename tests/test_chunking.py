@@ -1,452 +1,391 @@
-import pytest
+"""Chunk and shard sizes: ``recommend_encoding`` and the arithmetic below it."""
 
+import math
+
+import numpy as np
+import pytest
+import xarray as xr
+import zarr
+from hypothesis import given
+from hypothesis import strategies as st
+from reference import noise, raster, read, written
+from zarr.storage import MemoryStore
+
+from topozarr import create_pyramid, recommend_encoding
 from topozarr.chunking import (
-    MAX_INNER_CHUNKS,
+    VALID_CHUNKS_PER_SHARD,
     calculate_chunk_size,
     calculate_shard_size,
     fill_nonspatial_shards,
+    get_ideal_1d,
     get_ideal_dim,
     snap_chunk_to_source,
 )
 
-MB = 512 * 1024  # default target_chunk_bytes
+TARGET = 512 * 1024
+CPS = st.sampled_from(sorted(VALID_CHUNKS_PER_SHARD))
 
 
-def _fill(shards, chunks, shape, nonspatial_idx, cps=4, itemsize=4):
-    return fill_nonspatial_shards(
-        shards, chunks, shape, nonspatial_idx, itemsize, MB, cps
+def _blank(shape, dims=("y", "x"), dtype="f4", crs="EPSG:4326") -> xr.Dataset:
+    """A raster of any size that takes no memory."""
+    data = np.broadcast_to(np.zeros(1, dtype), shape)
+    ds = xr.Dataset(
+        {"v": (dims, data)},
+        coords={d: np.arange(float(n)) for d, n in zip(dims, shape)},
     )
+    return ds if crs is None else ds.proj.assign_crs(spatial_ref=crs)
 
 
-def test_chunk_and_shard_logic():
-    itemsize = 4
-    ideal_chunk = get_ideal_dim(itemsize, 1 * 1024 * 1024)
-
-    dim_size = 2000
-
-    chunk_size = calculate_chunk_size(dim_size, ideal_chunk)
-    assert chunk_size == 500
-
-    # chunks_per_shard=2 → 2 chunks per shard dim → shard=1000
-    shard_size = calculate_shard_size(dim_size, chunk_size, 2)
-    assert shard_size == 1000
-    assert shard_size % chunk_size == 0
+# --- arithmetic ---
 
 
-def test_small_dimension_handling():
-    size = 100
-    c = calculate_chunk_size(size, 512)
-    assert c == 100
-    # only 1 complete chunk fits, so shard is capped at 1 chunk regardless of chunks_per_shard
-    s = calculate_shard_size(size, c, 4)
-    assert s == 100
+@given(n=st.integers(1, 10**7), itemsize=st.sampled_from([1, 2, 4, 8]), cps=CPS)
+def test_chunk_and_shard_bounds(n, itemsize, cps):
+    ideal = get_ideal_dim(itemsize, TARGET)
+    chunk = calculate_chunk_size(n, ideal)
+    assert chunk == n if n <= ideal else ideal / 2 <= chunk <= ideal
+    shard = calculate_shard_size(n, chunk, cps)
+    assert shard % chunk == 0 and chunk <= shard <= min(n, cps * chunk)
+    # no smaller than asked unless the dim has no more whole chunks
+    assert shard == cps * chunk or n - shard < chunk
 
 
-def test_chunk_size_overrides(create_dataset):
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=1000, ny=1000)
-
-    pyramid_small = create_pyramid(ds, levels=1, target_chunk_bytes=1024)
-    pyramid_large = create_pyramid(ds, levels=1, target_chunk_bytes=10 * 1024 * 1024)
-
-    chunk_small = pyramid_small.encoding["/0"]["elevation"]["chunks"]
-    chunk_large = pyramid_large.encoding["/0"]["elevation"]["chunks"]
-
-    assert chunk_small[0] < chunk_large[0]
+def test_ideal_sizes():
+    assert get_ideal_dim(4, 4 * 500**2) == 500
+    assert str(get_ideal_1d(8, 8 * 5000 + 1)) == "5000"  # whole: a chunk size
+    assert calculate_chunk_size(100, 64) == 100  # small enough for one chunk
+    assert get_ideal_dim(8, 1) == get_ideal_1d(8, 1) == 128  # floor
+    assert calculate_chunk_size(129, 64) == 128  # floor
+    assert calculate_chunk_size(2000, 512) == 500  # even split, not 512 + rest
 
 
-def test_shard_size_overrides(create_dataset):
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=1000, ny=1000)
-
-    # chunks_per_shard=1 means shard dim == chunk dim
-    pyramid = create_pyramid(ds, levels=1, chunks_per_shard=1)
-
-    enc = pyramid.encoding["/0"]["elevation"]
-    assert enc["chunks"] == enc["shards"]
-
-
-def test_written_arrays_match_shard_encoding(create_dataset):
-    import numpy as np
-    import zarr
-
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=1000, ny=1000)
-    pyramid = create_pyramid(ds, levels=2, target_chunk_bytes=1024)
-    store = zarr.storage.MemoryStore()
-    pyramid.write(store)
-
-    root = zarr.open_group(store, mode="r")
-    for level_path, level_encoding in pyramid.encoding.items():
-        for var_name, var_enc in level_encoding.items():
-            arr = root[f"{level_path.lstrip('/')}/{var_name}"]
-            assert arr.chunks == var_enc["chunks"]
-            # coordinate encodings carry chunks only
-            assert arr.shards == var_enc.get("shards")
-
-    # metadata alone doesn't prove the write path stored real data: check
-    # level 0 (a verbatim copy) actually holds the source values, not a
-    # zero-filled or corrupted array
-    np.testing.assert_array_equal(root["0/elevation"][:], ds.elevation.values)
-
-
-def test_disable_sharding(create_dataset):
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=1000, ny=1000)
-    pyramid = create_pyramid(ds, levels=1, chunks_per_shard=None)
-    enc = pyramid.encoding["/0"]["elevation"]
-
-    assert "chunks" in enc
-    assert "shards" not in enc
-
-
-def test_snap_chunk_divides_source():
-    # src chunk 3600, ideal 362, cps 4 → shard 1200 divides 3600, chunk 300
-    c, cps = snap_chunk_to_source(20000, 362, 3600, 4)
-    assert (c, cps) == (300, 4)
-    assert 3600 % (c * cps) == 0
-
-
-def test_snap_chunk_multiple_of_source():
-    # src chunk 100: no divisor clears the 128 floor at any cps, so this falls
-    # through to the multiple rule at the requested cps
-    c, cps = snap_chunk_to_source(20000, 362, 100, 4)
-    assert cps == 4
-    assert (c * cps) % 100 == 0
-    assert 181 <= c <= 724  # within [ideal/2, ideal*2]
-
-
-def test_snap_chunk_no_candidate():
-    # prime src chunk admits no nested shard within tolerance
-    assert snap_chunk_to_source(20000, 362, 1009, 4) is None
-
-
-def test_snap_chunk_no_sharding():
-    # chunks_per_shard=None snaps the chunk itself
-    c, cps = snap_chunk_to_source(20000, 362, 3600, None)
-    assert (c, cps) == (360, 1)
-    assert 3600 % c == 0
-
-
-def test_snap_chunk_small_dim():
-    # dim fits in one chunk → defer to heuristic
-    assert snap_chunk_to_source(100, 362, 3600, 4) is None
-    assert snap_chunk_to_source(300, 362, 3600, 4) is None
-
-
-# --- chunks_per_shard flexing -------------------------------------------
-#
-# safe_chunks requires the write unit (the shard) to *divide* the dask block.
-# At the requested cps a dividing shard usually does not exist -- the >= 128
-# chunk floor rejects the small divisors -- so cps is an upper bound, flexed
-# down until one does.
+@given(
+    n=st.integers(1, 100_000),
+    src=st.integers(1, 4096),
+    cps=st.none() | CPS,
+    itemsize=st.sampled_from([1, 2, 4, 8]),
+    flex=st.booleans(),
+)
+def test_snapped_shards_nest_with_the_source(n, src, cps, itemsize, flex):
+    ideal = get_ideal_dim(itemsize, TARGET)
+    got = snap_chunk_to_source(n, ideal, src, cps, flex=flex)
+    if n <= ideal:
+        assert got is None  # one chunk: nothing to align
+        return
+    shards = {
+        (c, k)
+        for k in VALID_CHUNKS_PER_SHARD
+        if k <= (cps or 1) and (flex or k == (cps or 1))
+        for c in range(max(128, math.ceil(ideal / 2)), 2 * ideal + 1)
+        if src % (k * c) == 0
+    }
+    if got is None:
+        assert not shards  # never gives up while a dividing shard exists
+        return
+    chunk, k = got
+    assert chunk >= 128 and ideal / 2 <= chunk <= 2 * ideal
+    assert k in VALID_CHUNKS_PER_SHARD and k <= (cps or 1)
+    if flex and shards:
+        # dask can only write shards that divide its blocks
+        assert src % (chunk * k) == 0
+        assert k == max(found for _, found in shards)
+    else:
+        assert k == (cps or 1)
+        assert src % (chunk * k) == 0 or (chunk * k) % src == 0
 
 
 @pytest.mark.parametrize(
-    "src_chunk,expected",
-    [(500, (250, 2)), (750, (375, 2)), (256, (256, 1)), (1000, (250, 4))],
+    ("src", "cps", "flex", "want"),
+    [
+        (3600, 4, True, (300, 4)),  # divides at the requested count
+        (3600, None, True, (360, 1)),  # unsharded: the chunk itself divides
+        (3600, 2, True, (360, 2)),  # an upper bound, never raised
+        (750, 4, True, (375, 2)),  # lowered until a shard divides
+        (256, 4, True, (256, 1)),
+        (256, 4, False, (384, 4)),  # not dask: keep the count, use a multiple
+        (128, 4, True, (352, 4)),  # no usable divisor: a multiple
+        (1009, 4, True, None),  # prime
+        (0, 4, True, None),
+        (1, 4, True, (362, 4)),  # any chunk is a multiple of one pixel
+    ],
 )
-def test_snap_chunk_flexes_cps_down(src_chunk, expected):
-    assert snap_chunk_to_source(2000, 362, src_chunk, 4) == expected
-    chunk, cps = expected
-    assert src_chunk % (chunk * cps) == 0  # the shard divides the dask block
+def test_snap_worked_examples(src, cps, flex, want):
+    kw = {} if flex else {"flex": False}  # dask-safe unless told otherwise
+    assert snap_chunk_to_source(20_000, 362, src, cps, **kw) == want
 
 
-def test_snap_chunk_never_flexes_up():
-    # cps is an upper bound: a source that would admit a larger shard still
-    # gets the requested one
-    _, cps = snap_chunk_to_source(20000, 362, 3600, 2)
-    assert cps == 2
+@pytest.mark.parametrize(
+    ("n", "ideal", "src", "cps", "want"),
+    [
+        (1000, 128, 128, 1, (128, 1)),  # the smallest chunk allowed
+        (129, 128, 128, 1, (128, 1)),  # the first size that needs two
+        (9000, 200, 301, 2, (301, 2)),  # only two source chunks split in two
+    ],
+)
+def test_snap_at_the_limits(n, ideal, src, cps, want):
+    assert snap_chunk_to_source(n, ideal, src, cps, flex=False) == want
 
 
-def test_snap_chunk_prefers_divisor_over_multiple():
-    # 500 admits a dividing shard only at cps 2; the old rule would have taken
-    # a multiple at cps 4 instead, which safe_chunks rejects
-    chunk, cps = snap_chunk_to_source(2000, 362, 500, 4)
-    assert 500 % (chunk * cps) == 0
+def test_snap_accepts_half_the_ideal_chunk():
+    """Rather than fewer chunks per shard."""
+    assert snap_chunk_to_source(9000, 256, 256, 2) == (128, 2)
 
 
-def test_snap_chunk_falls_back_to_multiple_when_no_divisor_fits():
-    # src 128: the only divisor >= 128 is 128 itself, outside [181, 724]. The
-    # multiple rule still aligns reads, at the cost of a dask-unsafe shard.
-    chunk, cps = snap_chunk_to_source(2000, 362, 128, 4)
-    assert cps == 4
-    assert (chunk * cps) % 128 == 0
-    assert 128 % (chunk * cps) != 0
-
-
-@pytest.mark.parametrize("dask", [False, True])
-def test_pyramid_level0_chunks_snap_to_source(create_dataset, dask):
-    import xarray as xr
-    import zarr
-
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=2000, ny=2000, add_crs=False)
-    store = zarr.storage.MemoryStore()
-    ds.to_zarr(
-        store, consolidated=False, encoding={"elevation": {"chunks": (1000, 1000)}}
+@given(
+    spatial=st.tuples(st.integers(1, 1500), st.integers(1, 1500)),
+    extra=st.lists(st.integers(1, 5000), max_size=3),
+    itemsize=st.sampled_from([1, 4, 8]),
+    cps=CPS,
+)
+def test_leftover_shard_budget_is_bounded(spatial, extra, itemsize, cps):
+    chunks = [1] * len(extra) + list(spatial)
+    shards = [1] * len(extra) + [cps * c for c in spatial]
+    shape = (*extra, *shards[-2:])
+    out = fill_nonspatial_shards(
+        shards, chunks, shape, list(range(len(extra))), itemsize, TARGET, cps
     )
-    lazy = xr.open_dataset(
-        store, engine="zarr", chunks={} if dask else None, consolidated=False
-    )
-    lazy = lazy.proj.assign_crs(spatial_ref="EPSG:4326")
+    assert out[-2:] == shards[-2:]
+    assert all(1 <= o <= n and type(o) is int for o, n in zip(out, shape))
+    if cps == 1:
+        assert out == shards  # "one chunk per shard" stays literal
+    if out != shards:
+        assert math.prod(out) * itemsize <= TARGET * cps**2
+        # 16 B of index per inner chunk: a literal 2 KB, not MAX_INNER_CHUNKS,
+        # so raising that constant fails here
+        assert math.prod(o // c for o, c in zip(out, chunks)) * 16 <= 2048
 
-    pyramid = create_pyramid(lazy, levels=2)
-    enc0 = pyramid.encoding["/0"]["elevation"]
-    # level-0 shard nests with the 1000-px source chunks
-    for shard in enc0["shards"]:
-        assert 1000 % shard == 0 or shard % 1000 == 0
-    enc1 = pyramid.encoding["/1"]["elevation"]
-    if dask:
-        # level 1 has no source chunking to sniff -- its template is an
-        # unchunked placeholder -- so the 1000-px blocks are carried down by the
-        # cumulative factor, and its shard nests with the 500-px blocks a dask
-        # write of it will see
-        assert enc1["chunks"][0] != calculate_chunk_size(
-            1000, get_ideal_dim(4, 512 * 1024)
+
+@pytest.mark.parametrize(
+    ("shape", "nonspatial", "want"),
+    [
+        ((9, 318, 708), [0], [9, 318, 708]),  # fits in what is left of 8 MB
+        ((25, 318, 708), [0], [9, 318, 708]),  # capped by bytes
+        ((100, 6, 318, 708), [0, 1], [1, 6, 318, 708]),  # innermost first
+        ((5000, 28, 56), [0], [128, 28, 56]),  # capped by inner chunk count
+        ((4, 318, 708, 3), [0, 3], [3, 318, 708, 3]),
+    ],
+)
+def test_leftover_shard_budget_examples(shape, nonspatial, want):
+    shards = [1 if i in nonspatial else n for i, n in enumerate(shape)]
+    chunks = [n // 2 if n == 708 else n for n in shards]
+    assert (
+        fill_nonspatial_shards(shards, chunks, shape, nonspatial, 4, TARGET, 4) == want
+    )
+
+
+# --- recommend_encoding ---
+
+
+@st.composite
+def flat_rasters(draw):
+    """Any dim names and order, sizes from one pixel up, with extra dims."""
+    x, y = draw(st.permutations(["x", "lon", "X", "easting"]))[:2]
+    sizes = st.integers(1, 130) | st.integers(1000, 9000)
+    shape = {x: draw(sizes), y: draw(sizes)}
+    shape |= draw(
+        st.dictionaries(
+            st.sampled_from(["time", "band"]), st.integers(1, 400), max_size=2
         )
-        for shard in enc1["shards"]:
-            assert 500 % shard == 0
-    else:
-        # only level 0 reads the source; level 1 reuses its chunk so level-1
-        # shards nest with level-0 shards and one tile pass covers both
-        assert enc1["chunks"] == enc0["chunks"]
-        for s0, s1 in zip(enc0["shards"], enc1["shards"]):
-            assert (2 * s1) % s0 == 0
-
-
-def test_non_dask_snap_keeps_chunks_per_shard():
-    # 512-px source chunks (Meta CHM): flexing would give one chunk per shard;
-    # without dask the shard is a multiple of the source chunk instead
-    assert snap_chunk_to_source(65536, 724, 512, 4) == (512, 1)
-    assert snap_chunk_to_source(65536, 724, 512, 4, flex=False) == (768, 4)
-    # where a dividing shard exists at the requested chunks_per_shard, both agree
-    assert snap_chunk_to_source(20000, 362, 3600, 4, flex=False) == (300, 4)
-    assert snap_chunk_to_source(20000, 362, 3600, 4) == (300, 4)
-
-
-def test_fill_nonspatial_spends_leftover_budget():
-    # 318x708 spatial shard is 879 KB against an 8 MB budget, so the whole
-    # 9-wide return_period axis fits in the remainder
-    assert _fill([1, 318, 708], [1, 318, 354], (9, 318, 708), [0]) == [9, 318, 708]
-
-
-def test_fill_nonspatial_capped_by_budget_not_dim_size():
-    # same spatial shard, but 25 return periods exceed the leftover budget
-    assert _fill([1, 318, 708], [1, 318, 354], (25, 318, 708), [0]) == [9, 318, 708]
-
-
-def test_fill_nonspatial_noop_when_spatial_saturates_budget():
-    # a global raster already fills the 8 MB budget spatially; time stays 1
-    assert _fill([1, 1440, 1440], [1, 360, 360], (12, 18000, 36000), [0]) == [
-        1,
-        1440,
-        1440,
-    ]
-
-
-def test_fill_nonspatial_noop_at_one_chunk_per_shard():
-    # chunks_per_shard=1 means "one chunk per shard" and must stay literal
-    assert _fill([1, 159, 354], [1, 159, 354], (9, 159, 354), [0], cps=1) == [
-        1,
-        159,
-        354,
-    ]
-
-
-def test_fill_nonspatial_innermost_first():
-    # budget covers 9 chunks: return_period (innermost) takes 6, time gets none
-    assert _fill([1, 1, 318, 708], [1, 1, 318, 354], (100, 6, 318, 708), [0, 1]) == [
-        1,
-        6,
-        318,
-        708,
-    ]
-
-
-def test_fill_nonspatial_noop_without_nonspatial_dims():
-    assert _fill([318, 708], [318, 354], (318, 708), []) == [318, 708]
-
-
-def test_fill_nonspatial_capped_by_inner_chunk_count():
-    # a 28x56 level leaves room for 1337 timesteps by bytes alone, but the
-    # shard index costs 16 B per inner chunk, so the count is capped instead
-    assert _fill([1, 28, 56], [1, 28, 56], (5000, 28, 56), [0]) == [
-        MAX_INNER_CHUNKS,
-        28,
-        56,
-    ]
-
-
-def test_fill_nonspatial_inner_chunk_cap_accounts_for_spatial_chunks():
-    # spatial already holds 16 inner chunks, so only 8 are left of the 128
-    out = _fill([1, 1440, 1440], [1, 360, 360], (5000, 18000, 36000), [0], cps=16)
-    assert out[0] == MAX_INNER_CHUNKS // 16
-
-
-def _stacked_dataset(np, xr, nrp=8, ny=256, nx=256):
-    ds = xr.Dataset(
-        {
-            "wind_speed": (
-                ("return_period", "y", "x"),
-                np.random.rand(nrp, ny, nx).astype("f4"),
-            ),
-            "ead": (("y", "x"), np.random.rand(ny, nx).astype("f4")),
-        },
-        coords={
-            "x": np.linspace(0, nx - 1, nx),
-            "y": np.linspace(0, ny - 1, ny),
-            "return_period": np.arange(nrp),
-        },
     )
+    dims = tuple(draw(st.permutations(list(shape))))
+    dtype = draw(st.sampled_from(["u1", "i2", "f4", "f8"]))
+    return _blank([shape[d] for d in dims], dims, dtype, crs=None), x, y
+
+
+@pytest.mark.regression("cf8a4ed")
+@given(case=flat_rasters(), cps=st.none() | CPS, target=st.sampled_from([4096, TARGET]))
+def test_recommended_encoding_is_always_writable(case, cps, target):
+    ds, x, y = case
+    enc = recommend_encoding(
+        ds, x_dim=x, y_dim=y, chunks_per_shard=cps, target_chunk_bytes=target
+    )
+    v = enc.pop("v")
+    for dim, n, chunk in zip(ds.v.dims, ds.v.shape, v["chunks"], strict=True):
+        assert 1 <= chunk <= n
+        assert dim in (x, y) or chunk == 1  # readers fetch one step at a time
+    assert ("shards" in v) == (cps is not None)
+    for n, chunk, shard in zip(ds.v.shape, v["chunks"], v.get("shards", ())):
+        assert shard % chunk == 0 and shard <= n
+    # coordinates are listed only when they need splitting, and never sharded
+    assert set(enc) <= {x, y}
+    for name, e in enc.items():
+        assert set(e) == {"chunks"} and 128 <= e["chunks"][0] < ds.sizes[name]
+
+
+def test_recommended_encoding_reaches_the_store():
+    ds = raster(noise((300, 700)), crs=None).assign(profile=("x", noise((700,))))
+    # variables to pass over come first
+    ds = xr.Dataset({"label": ("t", ["a", "b"])}, {"t": [0, 1]}).merge(ds)
+    enc = recommend_encoding(ds, target_chunk_bytes=4096, chunks_per_shard=2)
+    assert enc["v"] == {"chunks": (128, 128), "shards": (256, 256)}
+    # over one spatial dim: sized along it alone; over none: left to xarray
+    assert enc["profile"] == {"chunks": (128,), "shards": (256,)}
+    assert enc["x"] == {"chunks": (350,)}
+    assert set(enc) == {"v", "profile", "x"}
+    tall = recommend_encoding(raster(noise((700, 300))), target_chunk_bytes=4096)
+    assert tall["y"] == {"chunks": (350,)} and "x" not in tall
+
+    store = MemoryStore()
+    ds.to_zarr(store, zarr_format=3, consolidated=False, encoding=enc)
+    group = zarr.open_group(store, mode="r")
+    for name, e in enc.items():
+        assert group[name].chunks == e["chunks"]
+        assert group[name].shards == e.get("shards")
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"chunks_per_shard": 3}, r"one of \[1, 2, 4, 8, 16, 32\], got 3"),
+        ({"chunks_per_shard": 64}, "got 64"),
+        ({"x_dim": "lon"}, "x_dim 'lon' not found"),
+        ({"y_dim": "lat"}, "y_dim 'lat' not found"),
+        ({"x_dim": "t"}, "nothing to encode"),
+    ],
+)
+def test_recommend_encoding_rejects(kw, match):
+    ds = raster(noise((4, 4)), crs=None).assign(series=("t", [1, 2]))
+    with pytest.raises(ValueError, match=match):
+        recommend_encoding(ds, **kw)
+
+
+# --- sources with their own chunks ---
+
+
+def _zarr_backed(shape, chunks) -> xr.Dataset:
+    store = MemoryStore()
+    group = zarr.open_group(store, mode="w")
+    group.create_array(
+        "v", shape=shape, chunks=chunks, dtype="f4", dimension_names=("y", "x")
+    )
+    for d, n in zip("yx", shape):
+        group.create_array(d, data=np.arange(float(n)), dimension_names=(d,))
+    ds = xr.open_zarr(store, consolidated=False, chunks=None)
     return ds.proj.assign_crs(spatial_ref="EPSG:4326")
 
 
-def test_stacked_dims_shard_but_chunk_singly():
-    import numpy as np
-    import xarray as xr
-
-    from topozarr.coarsen import create_pyramid
-
-    pyramid = create_pyramid(_stacked_dataset(np, xr), levels=2)
-
-    for level_enc in pyramid.encoding.values():
-        enc = level_enc["wind_speed"]
-        # chunk granularity along return_period is untouched, so readers still
-        # range-GET a single return period out of the shard
-        assert enc["chunks"][0] == 1
-        assert enc["shards"][0] == 8
-        # a purely spatial var gets the same spatial shard, with nothing to fill
-        assert level_enc["ead"]["shards"] == enc["shards"][1:]
-
-
-def test_stacked_dims_write_roundtrip():
-    import numpy as np
-    import xarray as xr
-    import zarr
-
-    from topozarr.coarsen import create_pyramid
-
-    ds = _stacked_dataset(np, xr, nrp=6)
+@pytest.mark.regression("e6f6fb9")
+@pytest.mark.parametrize("src", [256, 500, 750, 1000])
+def test_dask_source_writes_without_safe_chunks_false(src):
+    """Every level's shard divides its dask block, down to the level where no
+    chunk of usable size can."""
+    ds = _blank((2000, 2000)).chunk({"y": src, "x": src})
     pyramid = create_pyramid(ds, levels=2)
-    store = zarr.storage.MemoryStore()
-    pyramid.write(store)
-
-    root = zarr.open_group(store, mode="r")
-    for level_path, level_encoding in pyramid.encoding.items():
-        for var_name, var_enc in level_encoding.items():
-            arr = root[f"{level_path.lstrip('/')}/{var_name}"]
-            assert arr.chunks == var_enc["chunks"]
-            assert arr.shards == var_enc["shards"]
-
-    np.testing.assert_array_equal(root["0/wind_speed"][:], ds.wind_speed.values)
-
-
-def test_deep_pyramid_shard_index_stays_bounded():
-    """A long non-spatial axis over a deep pyramid must not blow up the index.
-
-    Spatial extent halves each level, so the byte budget alone would admit an
-    ever-growing number of single-element chunks; the index cost scales with
-    that count while the chunk it locates does not.
-    """
-    import math
-
-    import numpy as np
-    import xarray as xr
-
-    from topozarr.coarsen import create_pyramid
-
-    nt, ny, nx = 512, 64, 64
-    ds = xr.Dataset(
-        {"v": (("time", "y", "x"), np.zeros((nt, ny, nx), "f4"))},
-        coords={
-            "x": np.arange(nx),
-            "y": np.arange(ny),
-            "time": np.arange(nt),
-        },
-    ).proj.assign_crs(spatial_ref="EPSG:4326")
-
-    pyramid = create_pyramid(ds, levels=3)
-    for path, level_enc in pyramid.encoding.items():
-        enc = level_enc["v"]
-        inner = math.prod(
-            s // c for s, c in zip(enc["shards"], enc["chunks"], strict=True)
-        )
-        # 16 B of shard index per inner chunk; the index must stay under 2 KB.
-        # Deliberately a literal, not MAX_INNER_CHUNKS: raising the constant
-        # should fail this, not move the goalposts with it.
-        assert inner * 16 <= 2048, f"{path} shard holds {inner} chunks"
-        # the cap must not smother the fill entirely
-        assert enc["shards"][0] > 1
-
-
-def test_calculate_shard_size():
-    """calculate_shard_size must return values divisible by chunk_size and <= dim_size."""
-    test_cases = [
-        (815, 408, 4),  # only 1 complete chunk fits → shard=408
-        (128, 64, 4),  # 2 complete chunks fit, capped at 2 → shard=128
-    ]
-
-    for dim_size, chunk_size, chunks_per_shard in test_cases:
-        shard = calculate_shard_size(dim_size, chunk_size, chunks_per_shard)
-
-        assert shard % chunk_size == 0, (
-            f"shard {shard} not divisible by chunk {chunk_size}"
-        )
-
-        assert shard <= dim_size, f"shard {shard} exceeds dim {dim_size}"
-
-
-def test_coord_arrays_are_chunked(create_dataset):
-    import zarr
-
-    from topozarr.coarsen import create_pyramid
-
-    ds = create_dataset(nx=2000, ny=2000)
-    pyramid = create_pyramid(ds, levels=2, target_chunk_bytes=8192)
-
-    # f8 coords at an 8 KB target: 1024 elements per chunk, so 2000 splits in 2
-    assert pyramid.encoding["/0"]["x"] == {"chunks": (1000,)}
-    assert "shards" not in pyramid.encoding["/0"]["x"]
-
-    store = zarr.storage.MemoryStore()
-    pyramid.write(store)
-    root = zarr.open_group(store, mode="r")
-    assert root["0/x"].chunks == (1000,)
-    assert root["0/y"].chunks == (1000,)
-    # level 1 is half the size and fits in one chunk, so it is left alone
-    assert "x" not in pyramid.encoding["/1"]
-
-
-def test_small_coords_keep_xarray_default(create_dataset):
-    from topozarr.coarsen import create_pyramid
-
-    pyramid = create_pyramid(create_dataset(nx=64, ny=64), levels=2)
-    assert "x" not in pyramid.encoding["/0"]
-    assert "y" not in pyramid.encoding["/0"]
-
-
-def test_recommend_encoding_chunks_coords(create_dataset):
-    from topozarr.metadata import recommend_encoding
-
-    enc = recommend_encoding(create_dataset(nx=2000, ny=2000), target_chunk_bytes=8192)
-    assert enc["x"] == {"chunks": (1000,)}
-
-
-def test_coarser_levels_reuse_level0_chunk_without_source_chunks(create_dataset):
-    from topozarr.coarsen import create_pyramid
-
-    # 2300 px is not a power of 2, so each level's own heuristic would pick a
-    # different chunk (329 at level 0, 288 at level 1) and the shard grids
-    # would not nest
-    pyramid = create_pyramid(
-        create_dataset(nx=2300, ny=2300), levels=3, chunks_per_shard=2
+    assert pyramid.encoding["/0"] == recommend_encoding(ds)
+    if src == 256:  # level 1 blocks are 128 px, below the chunk band
+        pyramid = create_pyramid(ds, levels=1)
+    for level in range(pyramid.levels):
+        for shard in pyramid.encoding[f"/{level}"]["v"]["shards"]:
+            assert (src >> level) % shard == 0
+    pyramid.as_datatree().to_zarr(
+        MemoryStore(), zarr_format=3, consolidated=False, encoding=pyramid.encoding
     )
-    enc0, enc1 = (pyramid.encoding[f"/{i}"]["elevation"] for i in (0, 1))
-    assert enc1["chunks"] == enc0["chunks"]
+
+
+def test_dask_blocks_too_small_to_align_need_align_chunks():
+    ds = _blank((2000, 2000)).chunk({"y": 128, "x": 128})
+    kw = {"zarr_format": 3, "consolidated": False, "encoding": recommend_encoding(ds)}
+    with pytest.raises(ValueError, match="would overlap multiple Dask chunks"):
+        ds.to_zarr(MemoryStore(), **kw)
+    ds.to_zarr(MemoryStore(), align_chunks=True, **kw)
+
+
+def test_dask_nonspatial_shards_divide_the_block():
+    # air_temperature: 730 steps per block, shards would otherwise hold 128
+    ds = _blank((2920, 25, 53), ("time", "y", "x")).chunk({"time": 730})
+    pyramid = create_pyramid(ds, levels=2)
+    shards = [pyramid.encoding[f"/{i}"]["v"]["shards"][0] for i in range(2)]
+    assert shards == [73, 73]
+
+
+def test_one_dask_block_along_time_keeps_the_full_shard():
+    """Nothing to align to: the block spans the whole axis."""
+    ds = _blank((25, 300, 300), ("time", "y", "x"))
+    steps = recommend_encoding(ds)["v"]["shards"][0]
+    assert 25 % steps  # no divisor of the block, and none is needed
+    assert recommend_encoding(ds.chunk())["v"]["shards"][0] == steps
+
+
+def test_lowered_spatial_shards_do_not_widen_time():
+    """256 px blocks allow one chunk per shard, so time stays literal too."""
+    ds = _blank((40, 1024, 1024), ("time", "y", "x")).chunk({"y": 256, "x": 256})
+    v = recommend_encoding(ds)["v"]
+    assert v == {"chunks": (1, 256, 256), "shards": (1, 256, 256)}
+
+
+def test_unsharded_level_of_one_to_two_chunks_reuses_the_chunk():
+    ds = _zarr_backed((1600, 1600), (1600, 1600))
+    pyramid = create_pyramid(ds, factors=[1, 3], chunks_per_shard=None)
+    (c0, _), (c1, _) = (pyramid.encoding[f"/{i}"]["v"]["chunks"] for i in range(2))
+    assert c0 == c1 < 1600 // 3 < 2 * c0
+
+
+def test_indivisible_dask_blocks_keep_nonspatial_alignment():
+    """750 px blocks do not halve twice; time blocks still count."""
+    ds = _blank((40, 1500, 1500), ("time", "y", "x"))
+    ds = ds.chunk({"time": 10, "y": 750, "x": 750})
+    v = create_pyramid(ds, factors=[1, 4]).encoding["/1"]["v"]
+    assert v["shards"][0] > 1 and 10 % v["shards"][0] == 0
+
+
+def test_zarr_source_snaps_level0_and_reuses_its_chunk():
+    ds = _zarr_backed((2000, 2000), (1000, 1000))
+    ds = ds.assign(label=("t", ["a", "b"]))[["label", "v"]]
+    plain = recommend_encoding(_blank((2000, 2000)))["v"]
+    pyramid = create_pyramid(ds, levels=3)
+    level0, level1, level2 = (pyramid.encoding[f"/{i}"]["v"] for i in range(3))
+    assert level0 == {"chunks": (250, 250), "shards": (1000, 1000)} != plain
+    # the same chunk while a level still spans a level-0 shard, so shard grids
+    # nest and one tile pass writes several levels
+    assert level1["chunks"] == level0["chunks"]
+    assert level2["chunks"] != level0["chunks"]
     assert pyramid.summary(max_workers=1)["tile_k"] >= 1
+
+    unsharded = create_pyramid(ds, levels=2, chunks_per_shard=None).encoding
+    assert unsharded["/0"]["v"] == {"chunks": (250, 250)}
+    assert "shards" not in unsharded["/1"]["v"]
+
+
+@pytest.mark.parametrize("dims", [("y", "x", "t"), ("x", "t", "y")])
+def test_transposed_zarr_source_keeps_chunks_by_name(dims):
+    """xarray transposes the data but not ``encoding["chunks"]``."""
+    ds = _blank((4, 2000, 2000), ("t", "y", "x"), crs=None)
+    src = MemoryStore()
+    ds.to_zarr(
+        src,
+        zarr_format=3,
+        consolidated=False,
+        encoding={"v": {"chunks": (4, 500, 800)}},
+    )
+    ds = xr.open_zarr(src, consolidated=False, chunks=None)
+    want = dict(zip(("t", "y", "x"), recommend_encoding(ds)["v"]["chunks"]))
+    got = dict(zip(dims, recommend_encoding(ds.transpose(*dims))["v"]["chunks"]))
+    assert got == want
+
+
+def test_unchunked_source_levels_share_a_chunk():
+    pyramid = create_pyramid(_blank((2300, 2300)), levels=2, chunks_per_shard=2)
+    assert (
+        pyramid.encoding["/1"]["v"]["chunks"] == pyramid.encoding["/0"]["v"]["chunks"]
+    )
+
+
+def test_variables_that_disagree_on_chunks_are_not_snapped():
+    ds = _blank((2000, 2000)).chunk({"y": 1000, "x": 1000})
+    ds["w"] = ds.v.chunk({"y": 500, "x": 500})
+    plain = recommend_encoding(_blank((2000, 2000)))["v"]
+    assert recommend_encoding(ds)["v"] == recommend_encoding(ds)["w"] == plain
+    assert recommend_encoding(ds[["v"]])["v"] != plain
+
+
+def test_written_layout_is_the_planned_one():
+    data = noise((3, 300, 280))
+    pyramid = create_pyramid(
+        raster(data, ("band", "y", "x")), levels=2, target_chunk_bytes=2048
+    )
+    store = written(pyramid)
+    for path, level in pyramid.encoding.items():
+        for name, enc in level.items():
+            arr = zarr.open_array(store, path=f"{path}/{name}")
+            assert (arr.chunks, arr.shards) == (enc["chunks"], enc.get("shards"))
+    np.testing.assert_array_equal(read(store, 0), data)

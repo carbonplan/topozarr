@@ -85,6 +85,7 @@ extend-select = ["I"]
 [tool.pytest.ini_options]
 markers = [
     "conformance: validate against external spec tools (may be skipped with -m 'not conformance')",
+    "regression(*commits): pins the bugs those commits fixed",
 ]
 
 [tool.uv.sources]

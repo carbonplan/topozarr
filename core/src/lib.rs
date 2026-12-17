@@ -499,368 +499,188 @@ fn topozarr_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use ndarray::array;
+    use proptest::prelude::*;
+
+    /// One window by definition: no streaming, no early exits.
+    fn window_oracle(cells: &[f64], method: Method, fill: Option<f64>, skipna: bool) -> f64 {
+        if method == Method::Nearest {
+            return cells[0];
+        }
+        let mut valid = cells.to_vec();
+        if skipna {
+            valid.retain(|v| !v.is_nan() && Some(*v) != fill);
+        }
+        if valid.is_empty() {
+            let empty = fill.unwrap_or(f64::NAN);
+            return if method == Method::Sum { 0.0 } else { empty };
+        }
+        if valid.iter().any(|v| v.is_nan()) {
+            return f64::NAN;
+        }
+        valid.sort_by(f64::total_cmp);
+        let sum: f64 = valid.iter().sum();
+        let count = |v: f64| valid.iter().filter(|&&o| o == v).count();
+        let most = valid.iter().map(|&v| count(v)).max();
+        match method {
+            Method::Mean => sum / valid.len() as f64,
+            Method::Sum => sum,
+            Method::Max => valid[valid.len() - 1],
+            Method::Min | Method::Nearest => valid[0],
+            // sorted, so the first with the top count is the lowest
+            Method::Mode => valid
+                .iter()
+                .copied()
+                .find(|&v| Some(count(v)) == most)
+                .unwrap(),
+        }
+    }
+
+    /// Whole-array oracle: slices every output cell's window out of `a`.
+    fn oracle(
+        a: ArrayViewD<f64>,
+        stride: &[usize],
+        method: Method,
+        fill: Option<f64>,
+        skipna: bool,
+    ) -> ArrayD<f64> {
+        let out: Vec<usize> = a
+            .shape()
+            .iter()
+            .zip(stride)
+            .map(|(n, s)| (n / s).max(1))
+            .collect();
+        ArrayD::from_shape_fn(IxDyn(&out), |cell| {
+            let window = a.slice_each_axis(|ax| {
+                let (start, s) = (cell[ax.axis.index()], stride[ax.axis.index()]);
+                ndarray::Slice::from(start * s..((start + 1) * s).min(ax.len))
+            });
+            let cells: Vec<f64> = window.iter().copied().collect();
+            window_oracle(&cells, method, fill, skipna)
+        })
+    }
+
+    /// Debug output compares NaN equal to NaN.
+    fn text(a: &ArrayD<f64>) -> String {
+        format!("{:?} {:?}", a.shape(), a.iter().collect::<Vec<_>>())
+    }
+
+    fn any_method() -> impl Strategy<Value = Method> {
+        (0..Method::ALL.len()).prop_map(|i| Method::ALL[i].1)
+    }
+
+    // few distinct values, all multiples of 1/4: ties and missing cells are
+    // common, and sums are exact in any order
+    fn cell() -> impl Strategy<Value = f64> {
+        prop::sample::select(vec![f64::NAN, 0.0, -3.0, 1.25, 2.5, 4.0])
+    }
+
+    /// An array of 1 to 5 axes and a stride for each, some longer than the axis.
+    fn array_and_stride() -> impl Strategy<Value = (ArrayD<f64>, Vec<usize>)> {
+        prop::collection::vec((1usize..=5, 1usize..=3), 1..=5).prop_flat_map(|axes| {
+            let (shape, stride): (Vec<usize>, Vec<usize>) = axes.into_iter().unzip();
+            prop::collection::vec(cell(), shape.iter().product::<usize>()).prop_map(move |v| {
+                let a = ArrayD::from_shape_vec(IxDyn(&shape), v).unwrap();
+                (a, stride.clone())
+            })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn reduce_matches_oracle(
+            (a, stride) in array_and_stride(),
+            method in any_method(),
+            fill in prop::option::of(prop::sample::select(vec![0.0, 4.0, -9999.0])),
+            skipna: bool,
+            contiguous: bool,
+        ) {
+            // flipped views are tested from Python: ndarray's debug build
+            // panics on exact_chunks over a negative stride
+            let view = if contiguous { a.view() } else { a.view().reversed_axes() };
+            let got = reduce(view.view(), &stride, method, fill, skipna);
+            let want = oracle(view, &stride, method, fill, skipna);
+            prop_assert_eq!(text(&got), text(&want));
+        }
+
+        #[test]
+        fn integer_mean_and_sum_are_exact(v in prop::collection::vec(any::<i64>(), 1..9)) {
+            let a = ArrayD::from_shape_vec(IxDyn(&[v.len()]), v.clone()).unwrap();
+            let run = |method| reduce(a.view(), &[v.len()], method, None, true)[[0]];
+            let (sum, n) = (v.iter().map(|&x| x as i128).sum::<i128>(), v.len() as i128);
+            let bounds = (i64::MIN as i128, i64::MAX as i128);
+            prop_assert_eq!(run(Method::Sum) as i128, sum.clamp(bounds.0, bounds.1));
+            // nearest integer, and the even one when two are equally near
+            let mean = run(Method::Mean) as i128;
+            let off = 2 * (sum - mean * n).abs();
+            prop_assert!(off < n || (off == n && mean % 2 == 0), "{sum}/{n} gave {mean}");
+        }
+
+        #[test]
+        fn small_integers_agree_with_exact_floats(
+            v in prop::collection::vec(any::<i8>(), 1..9),
+            fill: Option<i8>,
+            method in any_method(),
+        ) {
+            let n = v.len();
+            let a = ArrayD::from_shape_vec(IxDyn(&[n]), v).unwrap();
+            let got = reduce(a.view(), &[n], method, fill, true)[[0]];
+            let cells: Vec<f64> = a.iter().map(|&x| x as f64).collect();
+            let want = window_oracle(&cells, method, fill.map(f64::from), true);
+            prop_assert_eq!(got, want.round_ties_even() as i8);
+        }
+
+        #[test]
+        fn nearest_composes_across_steps(v in prop::collection::vec(any::<u8>(), 144)) {
+            // corner of corners is the corner of the native window
+            let a = ArrayD::from_shape_vec(IxDyn(&[12, 12]), v).unwrap();
+            let step = |a: ArrayViewD<u8>, s| reduce(a, &[s, s], Method::Nearest, None, true);
+            prop_assert_eq!(step(step(a.view(), 2).view(), 3), step(a.view(), 6));
+        }
+
+        #[test]
+        fn pack_matches_definition(
+            v in prop::collection::vec(prop_oneof![cell(), any::<f64>()], 1..20),
+            scale in prop::sample::select(vec![0.5, 1.0, -2.0, 1e-4]),
+            offset in prop::sample::select(vec![0.0, 10.25]),
+        ) {
+            let x = ArrayD::from_shape_vec(IxDyn(&[v.len()]), v).unwrap();
+            let out: ArrayD<i16> = pack_array(x.view(), scale, offset, -9999);
+            for (&x, &got) in x.iter().zip(&out) {
+                let q = (x - offset) / scale;
+                let want = if q.is_nan() {
+                    -9999.0
+                } else {
+                    q.round_ties_even().clamp(i16::MIN as f64, i16::MAX as f64)
+                };
+                prop_assert_eq!(got as f64, want);
+            }
+        }
+    }
 
     #[test]
-    fn methods_names_match_parse() {
-        // every exported name parses, and nothing else does
-        for name in Method::names() {
-            assert!(Method::parse(name).is_ok(), "{name} does not parse");
+    fn unknown_method_lists_the_known_ones() {
+        assert_eq!(
+            Method::names_display(),
+            "'mean', 'max', 'min', 'sum', 'nearest', 'mode'"
+        );
+        for &(name, method) in Method::ALL {
+            assert_eq!(Method::parse(name).unwrap(), method);
         }
-        assert_eq!(Method::names().len(), Method::ALL.len());
         assert!(Method::parse("median").is_err());
     }
 
-    // values include NaN and the fill (0.0) so every skip branch runs
-    fn sample(shape: &[usize]) -> ArrayD<f64> {
-        let n = shape.iter().product::<usize>();
-        let flat = (0..n)
-            .map(|i| match (i * 7) % 6 {
-                0 => f64::NAN,
-                1 => 0.0,
-                k => k as f64 + i as f64 * 0.37,
-            })
-            .collect();
-        ArrayD::from_shape_vec(IxDyn(shape), flat).unwrap()
-    }
-
-    // few distinct values, so `mode` sees real majorities and ties
-    fn classes(shape: &[usize]) -> ArrayD<f64> {
-        let n = shape.iter().product::<usize>();
-        let flat = (0..n)
-            .map(|i| match (i * i * 7 + i * 3) % 11 {
-                0 => f64::NAN,
-                1 => 0.0,
-                k => [10.0, 20.0, 30.0][k % 3],
-            })
-            .collect();
-        ArrayD::from_shape_vec(IxDyn(shape), flat).unwrap()
-    }
-
-    type Input = fn(&[usize]) -> ArrayD<f64>;
-    const INPUTS: [Input; 2] = [sample, classes];
-
-    fn same(a: &ArrayD<f64>, b: &ArrayD<f64>) -> bool {
-        a.shape() == b.shape()
-            && a.iter()
-                .zip(b.iter())
-                .all(|(x, y)| x == y || (x.is_nan() && y.is_nan()))
-    }
-
-    const CASES: [(Option<f64>, bool); 3] = [(None, true), (Some(0.0), true), (None, false)];
-
-    // odd extents exercise trailing-partial trims
-    const ND_SHAPES: [&[usize]; 5] = [
-        &[7, 9],
-        &[3, 7, 9],
-        &[2, 3, 7, 9],
-        &[2, 1, 3, 7, 9],
-        &[2, 2, 1, 2, 5, 6],
-    ];
-
-    fn unit_leading(nd: usize, sy: usize, sx: usize) -> Vec<usize> {
-        let mut stride = vec![1; nd];
-        stride[nd - 2] = sy;
-        stride[nd - 1] = sx;
-        stride
-    }
-
     #[test]
-    fn row_fast_path_matches_generic() {
-        for (shape, input) in ND_SHAPES
-            .iter()
-            .flat_map(|&s| INPUTS.map(|input| (s, input)))
-        {
-            let a = input(shape);
-            for &(_, method) in Method::ALL {
-                for (sy, sx) in [(2, 2), (3, 2), (8, 4)] {
-                    let stride = unit_leading(shape.len(), sy, sx);
-                    for (fill, skipna) in CASES {
-                        let out = reduce(a.view(), &stride, method, fill, skipna);
-                        let window: Vec<usize> =
-                            shape.iter().zip(&stride).map(|(&n, &s)| s.min(n)).collect();
-                        let expect =
-                            reduce_generic(a.view(), &window, out.shape(), method, fill, skipna);
-                        assert!(
-                            same(&out, &expect),
-                            "{shape:?} {method:?} {stride:?} {fill:?} {skipna}"
-                        );
-                    }
-                }
+    fn first_of_equal_zeros_wins() {
+        // -0.0 == 0.0: the stored sign must not depend on the comparison used
+        for method in [Method::Max, Method::Min] {
+            for (pair, negative) in [([0.0f32, -0.0], false), ([-0.0, 0.0], true)] {
+                let a = ArrayD::from_shape_vec(vec![2], pair.to_vec()).unwrap();
+                let out = reduce(a.view(), &[2], method, None, true);
+                assert_eq!(out[[0]].is_sign_negative(), negative);
             }
         }
-    }
-
-    #[test]
-    fn nd_matches_folded_3d() {
-        // leading unit-stride axes are independent, so folding them is a no-op
-        for (shape, input) in [&[2usize, 3, 2, 8, 10][..], &[2, 1, 3, 2, 7, 9]]
-            .into_iter()
-            .flat_map(|s| INPUTS.map(|input| (s, input)))
-        {
-            let nd = shape.len();
-            let a = input(shape);
-            let lead = shape[..nd - 2].iter().product::<usize>();
-            let folded = a
-                .view()
-                .into_shape_with_order(IxDyn(&[lead, shape[nd - 2], shape[nd - 1]]))
-                .unwrap();
-            for &(_, method) in Method::ALL {
-                for (fill, skipna) in CASES {
-                    let out = reduce(a.view(), &unit_leading(nd, 2, 2), method, fill, skipna);
-                    let f = reduce(folded.view(), &[1, 2, 2], method, fill, skipna);
-                    let f = f.into_shape_with_order(IxDyn(out.shape())).unwrap();
-                    assert!(same(&out, &f), "{shape:?} {method:?} {fill:?} {skipna}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn nd_generic_with_leading_stride() {
-        // stride > 1 on leading axes forces the generic path; compare against a
-        // per-output-cell window slice
-        let shape = [3usize, 4, 2, 7, 9];
-        for (stride, input) in [[2usize, 1, 1, 2, 2], [3, 2, 2, 3, 2], [1, 4, 1, 8, 4]]
-            .into_iter()
-            .flat_map(|s| INPUTS.map(|input| (s, input)))
-        {
-            let a = input(&shape);
-            let window: Vec<usize> = shape.iter().zip(&stride).map(|(&n, &s)| s.min(n)).collect();
-            for &(_, method) in Method::ALL {
-                for (fill, skipna) in CASES {
-                    let out = reduce(a.view(), &stride, method, fill, skipna);
-                    let expect = ArrayD::from_shape_fn(IxDyn(out.shape()), |o| {
-                        let w = a.slice_each_axis(|ax| {
-                            let k = ax.axis.index();
-                            let s = o[k] * window[k];
-                            ndarray::Slice::from(s..s + window[k])
-                        });
-                        reduce_window(w.iter().copied(), method, fill, skipna, &mut Vec::new())
-                    });
-                    assert!(
-                        same(&out, &expect),
-                        "{method:?} {stride:?} {fill:?} {skipna}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn methods_basic_2x2() {
-        let a = array![[1.0f64, 2.0], [3.0, 4.0]].into_dyn();
-        for (method, expected) in [
-            (Method::Mean, 2.5),
-            (Method::Max, 4.0),
-            (Method::Min, 1.0),
-            (Method::Sum, 10.0),
-        ] {
-            let out = reduce(a.view(), &[2, 2], method, None, true);
-            assert_eq!(out.shape(), &[1, 1]);
-            assert_eq!(out[[0, 0]], expected);
-        }
-    }
-
-    #[test]
-    fn trims_trailing_partial_windows() {
-        // 3x3 with stride 2: only the complete top-left 2x2 window survives,
-        // matching coarsen(boundary="trim")
-        let a = array![[1.0f64, 2.0, 9.0], [3.0, 4.0, 9.0], [9.0, 9.0, 9.0]].into_dyn();
-        let out = reduce(a.view(), &[2, 2], Method::Mean, None, true);
-        assert_eq!(out.shape(), &[1, 1]);
-        assert_eq!(out[[0, 0]], 2.5);
-    }
-
-    #[test]
-    fn axis_smaller_than_stride_yields_one_window() {
-        let a = array![[1.0f64, 2.0, 3.0, 4.0]].into_dyn();
-        let out = reduce(a.view(), &[2, 2], Method::Sum, None, true);
-        assert_eq!(out.shape(), &[1, 2]);
-        assert_eq!(out[[0, 0]], 3.0);
-        assert_eq!(out[[0, 1]], 7.0);
-    }
-
-    #[test]
-    fn nan_handling_per_skipna() {
-        let a = array![[1.0f64, f64::NAN], [3.0, 5.0]].into_dyn();
-        let out = reduce(a.view(), &[2, 2], Method::Mean, None, true);
-        assert_eq!(out[[0, 0]], 3.0);
-        let out = reduce(a.view(), &[2, 2], Method::Mean, None, false);
-        assert!(out[[0, 0]].is_nan());
-        let out = reduce(a.view(), &[2, 2], Method::Max, None, false);
-        assert!(out[[0, 0]].is_nan());
-    }
-
-    #[test]
-    fn integer_fill_value_skipped() {
-        let a = array![[1u8, 255], [3, 5]].into_dyn();
-        let out = reduce(a.view(), &[2, 2], Method::Mean, Some(255), true);
-        assert_eq!(out[[0, 0]], 3); // (1 + 3 + 5) / 3
-        let out = reduce(a.view(), &[2, 2], Method::Min, Some(255), true);
-        assert_eq!(out[[0, 0]], 1);
-    }
-
-    #[test]
-    fn all_missing_window_semantics() {
-        // sum -> 0 (nansum); mean/max -> fill when given, else NaN
-        let a = array![[f64::NAN, f64::NAN], [f64::NAN, f64::NAN]].into_dyn();
-        assert_eq!(
-            reduce(a.view(), &[2, 2], Method::Sum, None, true)[[0, 0]],
-            0.0
-        );
-        assert!(reduce(a.view(), &[2, 2], Method::Mean, None, true)[[0, 0]].is_nan());
-        assert!(reduce(a.view(), &[2, 2], Method::Max, None, true)[[0, 0]].is_nan());
-        let out = reduce(a.view(), &[2, 2], Method::Mean, Some(-9999.0), true);
-        assert_eq!(out[[0, 0]], -9999.0);
-
-        let b = array![[7i32, 7], [7, 7]].into_dyn();
-        assert_eq!(
-            reduce(b.view(), &[2, 2], Method::Min, Some(7), true)[[0, 0]],
-            7
-        );
-        assert_eq!(
-            reduce(b.view(), &[2, 2], Method::Sum, Some(7), true)[[0, 0]],
-            0
-        );
-    }
-
-    #[test]
-    fn integer_sum_and_mean_are_exact_past_f64() {
-        // 2^53 + 1 is not an f64; an f64 accumulator returned 2^53
-        let big = (1i64 << 53) + 1;
-        let a = array![[big, big], [big, big]].into_dyn();
-        assert_eq!(
-            reduce(a.view(), &[2, 2], Method::Mean, None, true)[[0, 0]],
-            big
-        );
-        let b = array![[big, 0], [0, 0]].into_dyn();
-        assert_eq!(
-            reduce(b.view(), &[2, 2], Method::Sum, None, true)[[0, 0]],
-            big
-        );
-        // sums saturate at the dtype bounds, as before
-        let c = array![[200u8, 200], [200, 200]].into_dyn();
-        assert_eq!(
-            reduce(c.view(), &[2, 2], Method::Sum, None, true)[[0, 0]],
-            255
-        );
-        let d = array![[i64::MIN, i64::MIN], [-1, 0]].into_dyn();
-        assert_eq!(
-            reduce(d.view(), &[2, 2], Method::Sum, None, true)[[0, 0]],
-            i64::MIN
-        );
-    }
-
-    #[test]
-    fn integer_mean_rounds_half_to_even_both_signs() {
-        for (vals, want) in [
-            ([1i32, 2, 1, 2], 2),   // 1.5 -> 2
-            ([2, 3, 2, 3], 2),      // 2.5 -> 2
-            ([-1, -2, -1, -2], -2), // -1.5 -> -2
-            ([-2, -3, -2, -3], -2), // -2.5 -> -2
-            ([0, 0, 0, 1], 0),      // 0.25 -> 0
-            ([-1, 0, 0, 0], 0),     // -0.25 -> 0
-            ([-1, -1, -1, 0], -1),  // -0.75 -> -1
-        ] {
-            let a = ArrayD::from_shape_vec(IxDyn(&[2, 2]), vals.to_vec()).unwrap();
-            assert_eq!(
-                reduce(a.view(), &[2, 2], Method::Mean, None, true)[[0, 0]],
-                want,
-                "{vals:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn strided_view_takes_the_row_path() {
-        // a non-contiguous view is copied to standard layout, not rejected
-        let a = sample(&[3, 8, 10]);
-        let v = a.slice_each_axis(|_| ndarray::Slice::new(0, None, 2));
-        let out = reduce(v.view(), &[1, 2, 2], Method::Mean, None, true);
-        let expect = reduce(v.to_owned().view(), &[1, 2, 2], Method::Mean, None, true);
-        assert!(same(&out, &expect));
-    }
-
-    #[test]
-    fn nearest_picks_window_corner() {
-        let a = array![[1.0f64, 2.0, 5.0], [3.0, 4.0, 6.0], [7.0, 8.0, 9.0]].into_dyn();
-        // stride 2 on 3x3 trims to one window; corner is [0, 0]
-        let out = reduce(a.view(), &[2, 2], Method::Nearest, None, true);
-        assert_eq!(out.shape(), &[1, 1]);
-        assert_eq!(out[[0, 0]], 1.0);
-
-        let b = array![[1i32, 2, 3, 4], [5, 6, 7, 8]].into_dyn();
-        let out = reduce(b.view(), &[2, 2], Method::Nearest, None, true);
-        assert_eq!(out.shape(), &[1, 2]);
-        assert_eq!(out[[0, 0]], 1);
-        assert_eq!(out[[0, 1]], 3);
-    }
-
-    #[test]
-    fn nearest_ignores_fill_and_nan() {
-        // fill/NaN corners pass through unchanged regardless of skipna
-        let a = array![[f64::NAN, 2.0], [3.0, 4.0]].into_dyn();
-        assert!(reduce(a.view(), &[2, 2], Method::Nearest, None, true)[[0, 0]].is_nan());
-        let b = array![[255u8, 2], [3, 4]].into_dyn();
-        assert_eq!(
-            reduce(b.view(), &[2, 2], Method::Nearest, Some(255), true)[[0, 0]],
-            255
-        );
-    }
-
-    #[test]
-    fn nearest_composes_across_steps() {
-        // 2x then 2x equals 4x directly (corner-of-corners == corner-of-native)
-        let a = ArrayD::from_shape_fn(IxDyn(&[8, 8]), |ix| (ix[0] * 8 + ix[1]) as f64);
-        let two_step = reduce(
-            reduce(a.view(), &[2, 2], Method::Nearest, None, true).view(),
-            &[2, 2],
-            Method::Nearest,
-            None,
-            true,
-        );
-        let one_step = reduce(a.view(), &[4, 4], Method::Nearest, None, true);
-        assert_eq!(two_step, one_step);
-    }
-
-    #[test]
-    fn mode_picks_majority_and_lowest_on_ties() {
-        let mode = |vals: [u8; 4]| {
-            let a = ArrayD::from_shape_vec(IxDyn(&[2, 2]), vals.to_vec()).unwrap();
-            reduce(a.view(), &[2, 2], Method::Mode, None, true)[[0, 0]]
-        };
-        assert_eq!(mode([10, 80, 80, 80]), 80);
-        assert_eq!(mode([10, 80, 80, 20]), 80);
-        // ties keep the lowest value, not the first cell
-        assert_eq!(mode([80, 10, 10, 80]), 10);
-        assert_eq!(mode([40, 10, 30, 20]), 10);
-    }
-
-    #[test]
-    fn mode_skips_missing() {
-        let a = array![[255u8, 255], [255, 3]].into_dyn();
-        assert_eq!(
-            reduce(a.view(), &[2, 2], Method::Mode, Some(255), true)[[0, 0]],
-            3
-        );
-        // without skipna the fill is an ordinary class
-        assert_eq!(
-            reduce(a.view(), &[2, 2], Method::Mode, Some(255), false)[[0, 0]],
-            255
-        );
-        let b = array![[f64::NAN, f64::NAN], [f64::NAN, 2.0]].into_dyn();
-        assert_eq!(
-            reduce(b.view(), &[2, 2], Method::Mode, None, true)[[0, 0]],
-            2.0
-        );
-        assert!(reduce(b.view(), &[2, 2], Method::Mode, None, false)[[0, 0]].is_nan());
-        let c = array![[7i32, 7], [7, 7]].into_dyn();
-        assert_eq!(
-            reduce(c.view(), &[2, 2], Method::Mode, Some(7), true)[[0, 0]],
-            7
-        );
-        let d = array![[f64::NAN, f64::NAN]].into_dyn();
-        assert!(reduce(d.view(), &[2, 2], Method::Mode, None, true)[[0, 0]].is_nan());
     }
 
     #[test]
@@ -874,48 +694,20 @@ mod tests {
             [80, 20, 80, 80]
         ]
         .into_dyn();
-        let level1 = reduce(a.view(), &[2, 2], Method::Mode, None, true);
-        assert_eq!(level1, array![[10u8, 10], [10, 80]].into_dyn());
-        let chained = reduce(level1.view(), &[2, 2], Method::Mode, None, true);
-        let native = reduce(a.view(), &[4, 4], Method::Mode, None, true);
-        assert_eq!((chained[[0, 0]], native[[0, 0]]), (10, 80));
+        let step = |a: ArrayViewD<u8>, s| reduce(a, &[s, s], Method::Mode, None, true);
+        let chained = step(step(a.view(), 2).view(), 2);
+        assert_eq!((chained[[0, 0]], step(a.view(), 4)[[0, 0]]), (10, 80));
     }
 
     #[test]
-    fn three_d_unit_stride_on_leading_axis() {
-        let a = array![[[1.0f32, 2.0], [3.0, 4.0]], [[10.0, 20.0], [30.0, 40.0]]].into_dyn();
-        let out = reduce(a.view(), &[1, 2, 2], Method::Mean, None, true);
-        assert_eq!(out.shape(), &[2, 1, 1]);
-        assert_eq!(out[[0, 0, 0]], 2.5);
-        assert_eq!(out[[1, 0, 0]], 25.0);
-    }
-
-    #[test]
-    fn pack_nan_inf_and_range_saturate() {
-        let x = array![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e9, -1e9, 12.0].into_dyn();
-        let out: ArrayD<i16> = pack_array(x.view(), 1.0, 0.0, -9999);
-        assert_eq!(
-            out.as_slice().unwrap(),
-            &[-9999, i16::MAX, i16::MIN, i16::MAX, i16::MIN, 12]
-        );
-        let top: ArrayD<i64> = pack_array(array![1e30, -1e30].into_dyn().view(), 1.0, 0.0, 0);
-        assert_eq!(top.as_slice().unwrap(), &[i64::MAX, i64::MIN]);
-    }
-
-    #[test]
-    fn pack_rounds_ties_to_even_after_scale_offset() {
-        let x = array![10.5, 11.5, 12.5, 9.5].into_dyn();
-        let out: ArrayD<u8> = pack_array(x.view(), 1.0, 10.0, 255);
-        assert_eq!(out.as_slice().unwrap(), &[0, 2, 2, 0]);
-        let scaled: ArrayD<i32> = pack_array(array![0.25, 0.75].into_dyn().view(), 0.5, 0.0, 0);
-        assert_eq!(scaled.as_slice().unwrap(), &[0, 2]);
-    }
-
-    #[test]
-    fn pack_strided_view_keeps_logical_order() {
-        let x = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
-        let out: ArrayD<i16> = pack_array(x.t().into_dyn(), 1.0, 0.0, 0);
-        assert_eq!(out, array![[1i16, 4], [2, 5], [3, 6]].into_dyn());
+    fn pack_saturates_64_bit_integers() {
+        let x = array![1e30, -1e30, f64::INFINITY, f64::NEG_INFINITY, f64::NAN].into_dyn();
+        let signed: ArrayD<i64> = pack_array(x.view(), 1.0, 0.0, 7);
+        let want = array![i64::MAX, i64::MIN, i64::MAX, i64::MIN, 7];
+        assert_eq!(signed, want.into_dyn());
+        let unsigned: ArrayD<u64> = pack_array(x.view(), 1.0, 0.0, u64::MAX - 1);
+        let want = array![u64::MAX, 0, u64::MAX, 0, u64::MAX - 1];
+        assert_eq!(unsigned, want.into_dyn());
     }
 
     #[test]

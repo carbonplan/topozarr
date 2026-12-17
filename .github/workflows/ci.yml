@@ -39,3 +39,48 @@ jobs:
 
       - name: Run tests
         run: uv run pytest tests -n auto
+
+  versions:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    # some zarr and icechunk versions deadlock together
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest zarr, xarray, icechunk
+            packages: --upgrade zarr xarray icechunk
+          # xarray 2025.9 writes another fill value for x and y, which changes
+          # the hashes, and its align_chunks=True rejects small dask blocks
+          - name: oldest xarray
+            packages: xarray==2025.9.0
+            args: >-
+              --ignore tests/test_output_hashes.py
+              --deselect tests/test_chunking.py::test_dask_blocks_too_small_to_align_need_align_chunks
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: '3.13'
+
+      - name: Install the project
+        run: uv sync --group test
+
+      - name: Change versions
+        run: uv pip install cftime ${{ matrix.packages }}
+
+      - name: Run tests
+        run: uv run --no-sync pytest tests -n auto ${{ matrix.args }}

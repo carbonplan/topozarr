@@ -1,625 +1,469 @@
-"""Kernel and driver parity tests against xarray.coarsen(boundary="trim")."""
+"""Region geometry, shard encoding and upload handling below ``Pyramid.write``."""
 
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+import importlib.util
+import itertools
+import math
+import sys
+import time
+import types
+from concurrent.futures import Future, ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 import pytest
-import xarray as xr
 import zarr
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
-from hypothesis.extra import numpy as hnp
-from topozarr_core import DTYPES, METHODS, block_reduce, pack
-
-from topozarr.coarsen import create_pyramid
-from topozarr.engine import copy_region_shape, downsample_level
-
-# Methods with an xarray.coarsen equivalent, so a reference can be computed.
-# `nearest` and `mode` are excluded because xarray has no such reduction --
-# they are covered by _nearest_reference and _mode_reference below. Kept as a
-# subset of the kernel's own list rather than a fourth hand-written copy.
-NON_XR_METHODS = {"nearest", "mode"}
-XR_METHODS = [m for m in METHODS if m not in NON_XR_METHODS]
-
-
-def test_xr_methods_are_kernel_methods():
-    """Guard the exclusion list: anything new in the kernel is either
-    xarray-comparable (and belongs in XR_METHODS) or needs its own reference."""
-    assert set(XR_METHODS) <= set(METHODS)
-    assert set(METHODS) - set(XR_METHODS) == NON_XR_METHODS
-
-
-def _xr_reference(a: np.ndarray, stride: tuple[int, ...], method: str) -> np.ndarray:
-    dims = [f"d{i}" for i in range(a.ndim)]
-    windows = dict(zip(dims, stride))
-    da = xr.DataArray(a, dims=dims)
-    return getattr(da.coarsen(windows, boundary="trim"), method)().values
-
-
-@pytest.mark.parametrize("method", XR_METHODS)
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (8, 8),
-        (101, 100),
-        (7, 5),
-        (3,),
-        (2, 16, 17),
-        (2, 3, 8, 8),
-        (2, 3, 2, 8, 8),
-        (2, 1, 2, 5, 9, 10),
-    ],
+from reference import examples, noise, raster, read, stored_bytes, written
+from zarr.codecs import (
+    BytesCodec,
+    Crc32cCodec,
+    ShardingCodec,
+    TransposeCodec,
+    ZstdCodec,
 )
-def test_block_reduce_matches_xarray_float(method, shape):
-    rng = np.random.default_rng(42)
-    a = rng.random(shape).astype("f8")
-    stride = tuple(2 if i >= len(shape) - 2 else 1 for i in range(len(shape)))
-    got = block_reduce(a, stride, method)
-    want = _xr_reference(a, stride, method)
-    np.testing.assert_allclose(got, want)
-    assert got.dtype == a.dtype
+from zarr.storage import MemoryStore
+
+from topozarr import Pyramid, create_pyramid, engine
+
+# --- geometry ---
 
 
-@pytest.mark.parametrize("method", XR_METHODS)
-@pytest.mark.parametrize("dtype", ["f4", "f8"])
-def test_block_reduce_skipna_matches_xarray(method, dtype):
-    rng = np.random.default_rng(0)
-    a = rng.random((33, 34)).astype(dtype)
-    a[2:6, 3:9] = np.nan  # interior hole
-    a[10:12, 10:12] = np.nan  # full window hole
-    a[:, -1] = np.nan  # coastline edge
-    got = block_reduce(a, (2, 2), method)
-    want = _xr_reference(a, (2, 2), method).astype(dtype)
-    np.testing.assert_allclose(got, want, rtol=1e-6, equal_nan=True)
+@st.composite
+def grids_and_boxes(draw):
+    nd = draw(st.integers(1, 3))
+    grid = tuple(draw(st.integers(1, 7)) for _ in range(nd))
+    starts = [draw(st.integers(0, 12)) for _ in range(nd)]
+    return grid, tuple(slice(a, a + draw(st.integers(1, 12))) for a in starts)
 
 
-@pytest.mark.parametrize("method", ["max", "min"])
-@pytest.mark.parametrize("dtype", ["u1", "u2", "i2", "i4", "i8"])
-def test_block_reduce_int_exact(method, dtype):
-    dtype = np.dtype(dtype)
-    rng = np.random.default_rng(7)
-    a = rng.integers(0, 100, (15, 22)).astype(dtype)
-    got = block_reduce(a, (2, 2), method)
-    want = _xr_reference(a, (2, 2), method)
-    np.testing.assert_array_equal(got, want)
-    assert got.dtype == dtype
+@given(case=grids_and_boxes())
+def test_grid_regions_partition_the_box(case):
+    """Every cell of the box once, and no region crosses a grid line (two
+    regions sharing a shard would race)."""
+    grid, box = case
+    seen = np.zeros([b.stop for b in box], int)
+    regions = list(engine.grid_regions(grid, box))
+    for region in regions:
+        seen[region] += 1
+        for r, g in zip(region, grid):
+            assert r.start < r.stop and r.start // g == (r.stop - 1) // g
+    assert (seen[box] == 1).all() and seen.sum() == seen[box].size
+    assert engine.count_regions(grid, box) == len(regions)
 
 
-@pytest.mark.parametrize("dtype", ["u1", "u2", "i2", "i4", "i8"])
-def test_block_reduce_int_sum_exact(dtype):
-    dtype = np.dtype(dtype)
-    rng = np.random.default_rng(11)
-    a = rng.integers(0, 10, (15, 22)).astype(dtype)
-    got = block_reduce(a, (2, 2), "sum")
-    want = _xr_reference(a, (2, 2), "sum")
-    np.testing.assert_array_equal(got, want)
-    assert got.dtype == dtype
-
-
-@pytest.mark.parametrize("dtype", ["u1", "i2", "i4"])
-def test_block_reduce_int_mean_rounds_half_to_even(dtype):
-    dtype = np.dtype(dtype)
-    # left window: 1,2,3,4 -> mean 2.5 -> ties to even 2
-    # right window: 5,7,5,6 -> 5.75 -> 6 (truncation would give 5);
-    # signed: -2,-2,-1,-2 -> -1.75 -> -2 (truncation would give -1)
-    if dtype.kind == "u":
-        a = np.array([[1, 2, 5, 7], [3, 4, 5, 6]], dtype=dtype)
-        want = np.array([[2, 6]], dtype=dtype)
+@given(
+    axes=st.lists(
+        st.tuples(st.integers(1, 12), st.integers(1, 12), st.integers(12, 60)),
+        min_size=1,
+        max_size=3,
+    ),
+    itemsize=st.sampled_from([1, 8]),
+    budget=st.integers(1, 4000),
+)
+def test_copy_region_covers_whole_source_chunks_within_budget(axes, itemsize, budget):
+    shard, source, shape = zip(*axes)
+    got = engine.copy_region_shape(shard, shape, itemsize, source, budget)
+    aligned = all(
+        g == n or (g % s == 0 and g % c == 0)
+        for g, s, c, n in zip(got, shard, source, shape)
+    )
+    smallest = [min(math.lcm(s, c), n) for s, c, n in axes]
+    if math.prod(smallest) * itemsize <= budget:
+        assert aligned and list(got) == smallest
     else:
-        a = np.array([[1, 2, -2, -2], [3, 4, -1, -2]], dtype=dtype)
-        want = np.array([[2, -2]], dtype=dtype)
-    got = block_reduce(a, (2, 2), "mean")
-    np.testing.assert_array_equal(got, want)
-    assert got.dtype == dtype
-
-
-def test_block_reduce_fill_value_int():
-    a = np.array([[1, 3, -9, -9], [5, 7, -9, -9]], dtype="i2")
-    got = block_reduce(a, (2, 2), "mean", fill_value=-9)
-    # valid window averages 1,3,5,7 = 4; all-missing window returns fill
-    np.testing.assert_array_equal(got, np.array([[4, -9]], dtype="i2"))
-
-    got_max = block_reduce(a, (2, 2), "max", fill_value=-9)
-    np.testing.assert_array_equal(got_max, np.array([[7, -9]], dtype="i2"))
-
-
-def test_block_reduce_skipna_false_propagates_nan():
-    a = np.ones((4, 4), dtype="f8")
-    a[0, 0] = np.nan
-    got = block_reduce(a, (2, 2), "mean", skipna=False)
-    assert np.isnan(got[0, 0])
-    assert got[1, 1] == 1.0
-
-
-def _nearest_reference(a: np.ndarray, stride: tuple[int, ...]) -> np.ndarray:
-    # corner of each trimmed window; max(..., 1) keeps one window when an
-    # axis is smaller than its stride, matching the kernel
-    sel = tuple(slice(0, max((n // s) * s, 1), s) for n, s in zip(a.shape, stride))
-    return a[sel]
-
-
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (8, 8),
-        (101, 100),
-        (7, 5),
-        (3,),
-        (2, 16, 17),
-        (2, 3, 8, 8),
-        (2, 3, 2, 8, 8),
-        (2, 1, 2, 5, 9, 10),
-    ],
-)
-def test_block_reduce_nearest_matches_strided(shape):
-    rng = np.random.default_rng(42)
-    a = rng.random(shape).astype("f8")
-    a.flat[::7] = np.nan  # corners pass through, including NaN
-    stride = tuple(2 if i >= len(shape) - 2 else 1 for i in range(len(shape)))
-    got = block_reduce(a, stride, "nearest")
-    np.testing.assert_array_equal(got, _nearest_reference(a, stride))
-    assert got.dtype == a.dtype
-
-
-@pytest.mark.parametrize("dtype", ["u1", "u2", "i2", "i4", "i8"])
-def test_block_reduce_nearest_int_categorical(dtype):
-    # class codes survive unchanged: output values are a subset of the input
-    dtype = np.dtype(dtype)
-    rng = np.random.default_rng(7)
-    a = rng.choice(np.array([10, 20, 30, 80], dtype=dtype), (15, 22))
-    got = block_reduce(a, (2, 2), "nearest")
-    np.testing.assert_array_equal(got, _nearest_reference(a, (2, 2)))
-    assert got.dtype == dtype
-
-
-def test_block_reduce_nearest_ignores_fill():
-    # nearest is pure decimation: a fill corner is returned as-is
-    a = np.array([[255, 2], [3, 4]], dtype="u1")
-    got = block_reduce(a, (2, 2), "nearest", fill_value=255)
-    np.testing.assert_array_equal(got, np.array([[255]], dtype="u1"))
-
-
-def _mode_reference(
-    a: np.ndarray, stride: tuple[int, ...], fill_value: float | int | None = None
-) -> np.ndarray:
-    # most frequent non-missing value per trimmed window, lowest on ties
-    window = tuple(min(s, n) for n, s in zip(a.shape, stride))
-    out_shape = tuple(max(n // s, 1) for n, s in zip(a.shape, stride))
-    out = np.empty(out_shape, a.dtype)
-    for idx in np.ndindex(out_shape):
-        w = a[tuple(slice(i * s, i * s + s) for i, s in zip(idx, window))].ravel()
-        valid = [
-            v
-            for v in w.tolist()
-            if not (v != v or (fill_value is not None and v == fill_value))
-        ]
-        counts = Counter(valid)
-        if not counts:
-            out[idx] = np.nan if fill_value is None else fill_value
-        else:
-            out[idx] = min(counts, key=lambda v: (-counts[v], v))
-    return out
-
-
-@pytest.mark.parametrize("shape", [(8, 8), (101, 100), (7, 5), (3,), (2, 3, 8, 8)])
-@pytest.mark.parametrize("dtype", ["u1", "i2", "i8", "f4", "f8"])
-def test_block_reduce_mode_matches_reference(shape, dtype):
-    rng = np.random.default_rng(3)
-    a = rng.choice(np.array([10, 20, 30, 80, 255]), shape).astype(dtype)
-    stride = tuple(2 if i >= len(shape) - 2 else 1 for i in range(len(shape)))
-    got = block_reduce(a, stride, "mode", fill_value=255)
-    np.testing.assert_array_equal(got, _mode_reference(a, stride, 255))
-    np.testing.assert_array_equal(
-        block_reduce(a, stride, "mode"), _mode_reference(a, stride)
-    )
-    assert got.dtype == a.dtype
-
-
-def test_block_reduce_mode_skips_nan_and_ties_lowest():
-    a = np.array([[np.nan, 2.0, 7.0, 3.0], [2.0, np.nan, 3.0, 7.0]])
-    np.testing.assert_array_equal(block_reduce(a, (2, 2), "mode"), [[2.0, 3.0]])
-    assert np.isnan(block_reduce(a, (2, 2), "mode", skipna=False)[0, 0])
-
-
-def test_block_reduce_smaller_than_stride():
-    # axis smaller than stride collapses to size 1, matching max(n // s, 1)
-    a = np.arange(6, dtype="f8").reshape(1, 6)
-    got = block_reduce(a, (2, 2), "mean")
-    assert got.shape == (1, 3)
-    np.testing.assert_allclose(got[0], [0.5, 2.5, 4.5])
-
-
-def test_block_reduce_validation():
-    a = np.zeros((4, 4), dtype="f4")
-    with pytest.raises(ValueError, match="method"):
-        block_reduce(a, (2, 2), "median")
-    with pytest.raises(ValueError, match="stride"):
-        block_reduce(a, (2,), "mean")
-    with pytest.raises(TypeError, match="dtype"):
-        block_reduce(a.astype("c8"), (2, 2), "mean")
-
-
-@pytest.mark.parametrize("shards", [None, (8, 8)])
-def test_downsample_level_zarr_roundtrip(shards):
-    rng = np.random.default_rng(3)
-    data = rng.random((33, 31)).astype("f4")
-    data[5:9, 5:9] = np.nan
-
-    group = zarr.open_group(zarr.storage.MemoryStore(), mode="w")
-    src = group.create_array("src", shape=data.shape, dtype=data.dtype, chunks=(8, 8))
-    src[:] = data
-    dst = group.create_array(
-        "dst", shape=(16, 15), dtype=data.dtype, chunks=(4, 4), shards=shards
-    )
-
-    with ThreadPoolExecutor(2) as ex:
-        for future in downsample_level(
-            src, dst, stride=(2, 2), method="mean", executor=ex, skip_fill=True
-        ):
-            future.result()
-    want = _xr_reference(data, (2, 2), "mean").astype("f4")
-    np.testing.assert_allclose(dst[:], want, rtol=1e-6, equal_nan=True)
+        assert got == shard
+    assert engine.copy_region_shape(shard, shape, itemsize, None, budget) == shard
 
 
 def test_default_max_workers(monkeypatch):
-    from topozarr import engine
-
-    class FakeMem:
-        available = 2 * 5 * 1024**2 * 3  # budget of 3 x 5MB-footprint regions
-
-    monkeypatch.setattr(engine.psutil, "virtual_memory", lambda: FakeMem)
+    mb = 1024**2
+    free = mock.Mock(available=2 * engine.REGION_MEM_FACTOR * mb * 3)
+    monkeypatch.setattr(engine.psutil, "virtual_memory", lambda: free)
     monkeypatch.setattr(engine.os, "cpu_count", lambda: 4)
-
-    # memory-bound: 3 regions fit the budget
-    assert engine.default_max_workers(1024**2) == 3
-    # cpu-bound: tiny regions cap at cpu_count * 2
-    assert engine.default_max_workers(1) == 8
-    # never below 1, even when a region exceeds the budget
+    assert engine.default_max_workers(mb) == 3  # half the free memory
+    assert engine.default_max_workers(0) == 8  # two per CPU
+    free.available = 6
+    assert engine.default_max_workers(0) == 3  # an empty region counts as a byte
+    free.available = 2 * engine.REGION_MEM_FACTOR * mb * 3
     assert engine.default_max_workers(2**40) == 1
+    monkeypatch.setattr(engine.os, "cpu_count", lambda: None)
+    assert engine.default_max_workers(0) == 8
 
 
-def test_copy_region_shape():
-    shard, shape, itemsize = (8, 8), (64, 64), 4
+def test_region_timer_adds_up():
+    timer = engine.RegionTimer()
+    timer.add(block_s=3.0, reduce_s=1.0)
+    timer.add(write_s=0.5, skipped=True)
+    timer.add(reduce_s=0.25)  # a partial entry, not a region
+    assert timer.as_dict() == {
+        "regions": 2,
+        "skipped": 1,
+        "read_s": 1.75,
+        "reduce_s": 1.25,
+        "write_s": 0.5,
+    }
 
-    # no source chunk info → plain shard grid
-    assert copy_region_shape(shard, shape, itemsize, None, 2**30) == (8, 8)
-    # source chunks a multiple of the shard → region widens to source chunks
-    assert copy_region_shape(shard, shape, itemsize, (16, 16), 2**30) == (16, 16)
-    # misaligned grids → lcm, clipped at array bounds
-    assert copy_region_shape(shard, shape, itemsize, (12, 12), 2**30) == (24, 24)
-    assert copy_region_shape(shard, shape, itemsize, (48, 96), 2**30) == (48, 64)
-    # lcm region over budget → fall back to shard grid
-    assert copy_region_shape(shard, shape, itemsize, (16, 16), 4) == (8, 8)
+
+def test_tile_pass_times_each_phase(monkeypatch):
+    clock = itertools.count()  # every reading is one second after the last
+    monkeypatch.setattr(engine, "perf_counter", lambda: next(clock))
+    values = noise((8, 8))
+    dsts = [zarr.zeros((n, n), chunks=(n, n), dtype="f4") for n in (8, 4, 2)]
+    timer = engine.RegionTimer()
+    with ThreadPoolExecutor(1) as ex:
+        futures = engine.write_tiles(
+            values,
+            dsts,
+            [(), (2, 2), (2, 2)],
+            tile_shape=(8, 8),
+            method="mean",
+            fill_value=None,
+            executor=ex,
+            timer=timer,
+            skip_fill=True,
+            ram=np.empty((1, 1), "f4"),
+            ram_steps=[((2, 2), (1, 1))],
+            ram_box=(slice(0, 1), slice(0, 1)),
+        )
+        for future in futures:
+            future.result()
+    got = timer.as_dict()
+    # one read; two levels and the in-memory one reduced; three levels written
+    assert (got["read_s"], got["reduce_s"], got["write_s"]) == (1, 3, 3)
 
 
-class _CountingStore(zarr.storage.MemoryStore):
-    """MemoryStore that records set/delete keys."""
+def test_level_pass_times_reads_and_writes(monkeypatch):
+    clock = itertools.count()
+    monkeypatch.setattr(engine, "perf_counter", lambda: next(clock))
+    src, dst = (zarr.zeros((n, n), chunks=(n, n), dtype="f4") for n in (8, 4))
+    timer = engine.RegionTimer()
+    with ThreadPoolExecutor(1) as ex:
+        for future in engine.downsample_level(
+            src, dst, stride=(2, 2), method="mean", executor=ex, timer=timer,
+            skip_fill=False,
+        ):  # fmt: skip
+            future.result()
+    got = timer.as_dict()
+    # the block took three readings, one of them in the kernel
+    assert (got["read_s"], got["reduce_s"], got["write_s"]) == (2, 1, 1)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.set_keys: list[str] = []
-        self.delete_keys: list[str] = []
+
+def _fresh_engine(monkeypatch, **indexing):
+    """``engine.py`` imported again with other names in ``zarr.core.indexing``."""
+    moved = types.ModuleType("zarr.core.indexing")
+    vars(moved).update(indexing)
+    monkeypatch.setitem(sys.modules, "zarr.core.indexing", moved)
+    spec = importlib.util.spec_from_file_location("engine_again", engine.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_import_survives_zarr_moving_its_internals(monkeypatch):
+    order = engine.morton_order
+    renamed = _fresh_engine(monkeypatch, morton_order_coords=order)  # zarr 3.4
+    assert renamed._FAST_SHARDS and renamed.morton_order is order
+    assert not _fresh_engine(monkeypatch)._FAST_SHARDS
+
+
+# --- write_shard ---
+
+
+@st.composite
+def shard_layouts(draw):
+    nd = draw(st.integers(1, 3))
+    chunk = tuple(draw(st.integers(1, 4)) for _ in range(nd))
+    shard = tuple(c * draw(st.integers(1, 4)) for c in chunk)
+    shape = tuple(draw(st.integers(1, 2 * s)) for s in shard)
+    return chunk, shard, shape
+
+
+@examples(80)
+@given(
+    layout=shard_layouts(),
+    dtype=st.sampled_from(["u1", "i2", "f4", "f8"]),
+    fill=st.sampled_from([0, 3]),
+    compressors=st.sampled_from(
+        [(), (ZstdCodec(),), (ZstdCodec(level=5), Crc32cCodec())]
+    ),
+    endian=st.sampled_from(["little", "big"]),
+    write_empty=st.booleans(),
+    seed=st.integers(0, 99),
+)
+def test_write_shard_stores_the_bytes_zarr_would(
+    layout, dtype, fill, compressors, endian, write_empty, seed
+):
+    """The fast path re-implements zarr's shard encoding; nothing may differ."""
+    chunk, shard, shape = layout
+    # about half the cells are fill, in runs, so some inner chunks are empty
+    data = np.random.default_rng(seed).integers(0, 5, shape).astype(dtype)
+    data[tuple(slice(0, max(1, n // 2)) for n in shape)] = fill
+
+    stores = []
+    for fast in (True, False):
+        store = MemoryStore()
+        with (
+            mock.patch.object(engine, "_FAST_SHARDS", fast),
+            zarr.config.set({"array.write_empty_chunks": write_empty}),
+        ):
+            arr = zarr.create_array(
+                store,
+                shape=shape,
+                chunks=chunk,
+                shards=shard,
+                dtype=dtype,
+                fill_value=fill,
+                compressors=compressors,
+                serializer=BytesCodec(endian=None if dtype == "u1" else endian),
+            )
+            arr[...] = 1  # stale data, so an all-fill shard has to be deleted
+            for region in engine.shard_aligned_regions(arr):
+                upload = engine.write_shard(arr, region, data[region])
+                assert isinstance(upload, Future) == fast
+                if upload is not None:
+                    upload.result()
+        stores.append(stored_bytes(store))
+        np.testing.assert_array_equal(arr[...], data)
+    assert stores[0] == stores[1]
+
+
+def _array(**kw) -> zarr.Array:
+    kw = {"shape": (8, 8), "chunks": (2, 2), "shards": (4, 4), "dtype": "f4"} | kw
+    return zarr.create_array(MemoryStore(), fill_value=0, **kw)
+
+
+def _sharded_by(**kw) -> zarr.Array:
+    """An array whose only codec is a hand-built sharding codec."""
+    codec = ShardingCodec(chunk_shape=(2, 2), **kw)
+    return _array(chunks=(4, 4), shards=None, serializer=codec, compressors=())
+
+
+@pytest.mark.parametrize(
+    ("arr", "region"),
+    [
+        (_array(shards=None), (4, 4)),  # unsharded
+        (_array(), (2, 4)),  # part of a shard
+        (_array(zarr_format=2, shards=None), (4, 4)),
+        (_array(filters=[TransposeCodec(order=(1, 0))]), (4, 4)),
+        (_sharded_by(index_location="start"), (4, 4)),
+    ],
+    ids=["unsharded", "partial", "v2", "transposed", "index-first"],
+)
+def test_write_shard_leaves_other_layouts_to_zarr(arr, region):
+    block = np.arange(1, math.prod(region) + 1, dtype="f4").reshape(region)
+    at = tuple(slice(0, n) for n in region)
+    assert engine.write_shard(arr, at, block) is None
+    np.testing.assert_array_equal(arr[at], block)
+    assert (arr[4:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "value"),
+    [
+        (ShardingCodec, "subchunk_write_order", "lexicographic"),  # zarr >= 3.4
+        (ShardingCodec, "_get_index_chunk_spec", None),
+        (BytesCodec, "_encode_sync", None),
+    ],
+)
+def test_write_shard_checks_the_internals_it_uses(monkeypatch, owner, name, value):
+    arr = _array()
+    assert engine._sharding(arr) is not None
+    if value is None:
+        monkeypatch.delattr(owner, name)
+    else:
+        monkeypatch.setattr(owner, name, value, raising=False)
+    # the codec object may hold a copy of its own
+    vars(arr.metadata.codecs[0]).pop(name, None)
+    assert engine._sharding(arr) is None
+
+
+def test_write_shard_casts_other_dtypes_through_zarr():
+    arr = _array()
+    assert engine.write_shard(arr, np.s_[0:4, 0:4], np.ones((4, 4), "i2")) is None
+    assert (arr[:4, :4] == 1).all()
+
+
+# --- drivers ---
+
+
+def test_drivers_default_to_the_whole_array():
+    """``write_tiles`` and ``downsample_level`` called without a plan or box."""
+    data = noise((10, 13))
+    data[:4, :4] = np.nan
+    group = zarr.open_group(MemoryStore(), mode="w")
+    level0, level1, again = (
+        group.create_array(n, shape=s, chunks=(2, 2), dtype="f4", fill_value=np.nan)
+        for n, s in (("0", (10, 13)), ("1", (5, 6)), ("again", (5, 6)))
+    )
+    kw = {"method": "mean", "fill_value": None, "skip_fill": True}
+    timer = engine.RegionTimer()
+    with ThreadPoolExecutor(2) as ex:
+        tiles = engine.write_tiles(
+            data,
+            [level0, level1],
+            [(), (2, 2)],
+            tile_shape=(4, 4),
+            executor=ex,
+            timer=timer,
+            **kw,
+        )
+        for f in tiles:
+            f.result()
+        for f in engine.downsample_level(
+            level0, again, stride=(2, 2), executor=ex, timer=timer, **kw
+        ):
+            f.result()
+    np.testing.assert_array_equal(level0[...], data)
+    want = data[:10, :12].reshape(5, 2, 6, 2).mean(axis=(1, 3), dtype="f8")
+    np.testing.assert_array_equal(level1[...], want.astype("f4"))
+    np.testing.assert_array_equal(again[...], level1[...])
+    # 3x4 tiles, then 3x3 chunks of which the all-NaN corner is not written
+    assert (timer.regions, timer.skipped) == (21, 1)
+
+
+def test_downsample_level_rejects_mismatched_stride():
+    arr = _array()
+    with ThreadPoolExecutor(1) as ex, pytest.raises(ValueError, match="src ndim 2"):
+        engine.downsample_level(
+            arr, arr, stride=(2,), method="mean", executor=ex, skip_fill=True
+        )
+
+
+class _Recorder(MemoryStore):
+    def __init__(self, **kw) -> None:
+        super().__init__(**kw)
+        self.calls: list[tuple[str, str]] = []
 
     async def set(self, key, value):
-        self.set_keys.append(key)
+        self.calls.append(("set", key))
         await super().set(key, value)
 
     async def delete(self, key):
-        self.delete_keys.append(key)
+        self.calls.append(("delete", key))
         await super().delete(key)
 
 
-def test_write_skips_all_fill_shards():
-    data = np.full((512, 512), np.nan, dtype="f4")
-    data[:256, :256] = 1.0
-    ds = xr.Dataset(
-        {"v": (("y", "x"), data)},
-        coords={"x": np.arange(512.0), "y": np.arange(512.0)},
-    ).proj.assign_crs(spatial_ref="EPSG:4326")
-    pyramid = create_pyramid(ds, levels=2, chunks_per_shard=1)
-    for lvl, n in (("/0", 256), ("/1", 128)):
-        pyramid.encoding[lvl]["v"] = {"chunks": (n, n), "shards": (n, n)}
-    store = _CountingStore()
-    pyramid.write(store)
-
-    # only the non-fill shard of each level is written; no deletes for the rest
-    written = sorted(k for k in store.set_keys if "/v/c/" in k)
-    assert written == ["0/v/c/0/0", "1/v/c/0/0"]
-    assert [k for k in store.delete_keys if "/v/c/" in k] == []
-    np.testing.assert_array_equal(zarr.open_array(store, path="0/v")[:], data)
+@pytest.mark.regression("e266651", "bf27b3f")
+@pytest.mark.parametrize("budget", [1, 1 << 28], ids=["per-level", "one-pass"])
+@pytest.mark.parametrize(("dtype", "fill"), [("f4", None), ("i2", -1)])
+def test_all_fill_shards_cost_no_requests(budget, dtype, fill):
+    """An ocean of NaN must not turn into one PUT or DELETE per shard."""
+    data = np.full((64, 64), np.nan if fill is None else fill, dtype)
+    data[:32, :32] = 1
+    pyramid = create_pyramid(raster(data, fill=fill), levels=2)
+    for level, n in (("/0", 32), ("/1", 16)):
+        pyramid.encoding[level]["v"] = {"chunks": (n, n), "shards": (n, n)}
+    store = written(pyramid, _Recorder(), max_region_bytes=budget)
+    assert sorted(c for c in store.calls if "/v/c/" in c[1]) == [
+        ("set", "0/v/c/0/0"),
+        ("set", "1/v/c/0/0"),
+    ]
+    np.testing.assert_array_equal(read(store, 0), data)
 
 
-@pytest.mark.parametrize("method", XR_METHODS)
-def test_pyramid_parity_with_xarray(create_dataset, method):
-    """Full-pipeline parity: written levels match coarsen(boundary='trim')."""
-    ds = create_dataset(nx=37, ny=41)
-    ds["elevation"].values[3:7, 3:7] = np.nan
-    ds["elevation"].values[:, 0] = np.nan
-
-    pyramid = create_pyramid(ds, levels=3, method=method)
-    store = zarr.storage.MemoryStore()
-    pyramid.write(store)
-    dt = xr.open_datatree(store, engine="zarr", consolidated=False)
-
-    ref = ds
-    for lvl in range(3):
-        got = dt[str(lvl)].ds
-        np.testing.assert_allclose(
-            got.elevation.values,
-            ref.elevation.values.astype("f4"),
-            rtol=1e-5,
-            equal_nan=True,
-        )
-        np.testing.assert_allclose(got.x.values, ref.x.values)
-        np.testing.assert_allclose(got.y.values, ref.y.values)
-        ref = getattr(ref.coarsen(x=2, y=2, boundary="trim"), method)()
+# --- uploads in flight ---
 
 
-def test_pyramid_extra_dim(create_dataset):
-    ds = create_dataset(nx=16, ny=16).expand_dims(time=3).copy(deep=True)
-    pyramid = create_pyramid(ds, levels=2)
-    store = zarr.storage.MemoryStore()
-    pyramid.write(store)
-    dt = xr.open_datatree(store, engine="zarr", consolidated=False)
-
-    assert dt["1"].ds.elevation.shape == (3, 8, 8)
-    want = ds.coarsen(x=2, y=2, boundary="trim").mean()
-    np.testing.assert_allclose(
-        dt["1"].ds.elevation.values, want.elevation.values, rtol=1e-6
-    )
+def test_no_regions_is_done_at_once():
+    with ThreadPoolExecutor(1) as ex:
+        (done,) = engine._Uploads().submit(ex, lambda region: None, [])
+        assert done.done() and done.result() is None
 
 
-def test_pyramid_write_local_store(create_dataset, tmp_path):
-    ds = create_dataset(nx=16, ny=16)
-    pyramid = create_pyramid(ds, levels=2)
-    pyramid.write(tmp_path / "pyramid.zarr")
-
-    dt = xr.open_datatree(tmp_path / "pyramid.zarr", engine="zarr", consolidated=False)
-    assert set(dt.children) == {"0", "1"}
-    np.testing.assert_array_equal(dt["0"].ds.elevation.values, ds.elevation.values)
+def _many_shards() -> Pyramid:
+    """256 one-shard tiles, two levels deep."""
+    pyramid = create_pyramid(raster(noise((256, 256))), levels=2)
+    for level, n in (("/0", 16), ("/1", 8)):
+        pyramid.encoding[level]["v"] = {"chunks": (n, n), "shards": (n, n)}
+    return pyramid
 
 
-def test_pyramid_write_s3_obstore(create_dataset, s3_zarr_store):
-    pytest.importorskip("moto")
-    ds = create_dataset(nx=16, ny=16)
-    pyramid = create_pyramid(ds, levels=2)
-    pyramid.write(s3_zarr_store)
+@pytest.mark.regression("c13d79c")
+def test_uploads_overlap_up_to_the_limit():
+    class Slow(MemoryStore):
+        now = peak = 0
 
-    dt = xr.open_datatree(s3_zarr_store, engine="zarr", consolidated=False)
-    assert set(dt.children) == {"0", "1"}
-    np.testing.assert_array_equal(dt["0"].ds.elevation.values, ds.elevation.values)
-    np.testing.assert_allclose(
-        dt["1"].ds.elevation.values,
-        ds.coarsen(x=2, y=2, boundary="trim").mean().elevation.values,
-        rtol=1e-6,
-    )
+        async def set(self, key, value):
+            if "/v/c/" in key:
+                Slow.now += 1
+                Slow.peak = max(Slow.peak, Slow.now)
+                await asyncio.sleep(0.01)
+                Slow.now -= 1
+            await super().set(key, value)
 
-
-def test_pyramid_write_icechunk(create_dataset, tmp_path):
-    icechunk = pytest.importorskip("icechunk")
-    ds = create_dataset(nx=16, ny=16)
-    pyramid = create_pyramid(ds, levels=2)
-
-    repo = icechunk.Repository.create(
-        icechunk.local_filesystem_storage(str(tmp_path / "repo"))
-    )
-    session = repo.writable_session("main")
-    pyramid.write(session.store)
-    session.commit("write pyramid")
-
-    dt = xr.open_datatree(
-        repo.readonly_session("main").store, engine="zarr", consolidated=False
-    )
-    assert set(dt.children) == {"0", "1"}
-    np.testing.assert_array_equal(dt["0"].ds.elevation.values, ds.elevation.values)
-    np.testing.assert_allclose(
-        dt["1"].ds.elevation.values,
-        ds.coarsen(x=2, y=2, boundary="trim").mean().elevation.values,
-        rtol=1e-6,
-    )
+    written(_many_shards(), Slow(), max_workers=2)
+    # per worker: sharing one queue would stop at one more than the limit
+    limit = engine.MAX_UPLOADS_PER_WORKER
+    assert limit + 1 < Slow.peak <= 2 * limit
 
 
-@pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_block_reduce_accepts_every_exported_dtype(dtype, method):
-    a = np.arange(16, dtype=dtype).reshape(4, 4)
-    out = block_reduce(a, (2, 2), method)
-    assert out.dtype == a.dtype and out.shape == (2, 2)
+@pytest.mark.regression("c13d79c")
+@pytest.mark.parametrize("fail_at", [1, 40, 320], ids=["first", "middle", "last"])
+def test_failed_upload_surfaces_once_nothing_is_in_flight(fail_at):
+    class Flaky(MemoryStore):
+        sets = 0
+        returned = False
+        late: list[str] = []
+
+        async def set(self, key, value):
+            if "/v/c/" in key:
+                Flaky.sets += 1
+                nth = Flaky.sets
+                await asyncio.sleep(0.002)
+                if nth == fail_at:
+                    raise OSError("injected")
+            if Flaky.returned:
+                Flaky.late.append(key)
+            await super().set(key, value)
+
+    Flaky.late = []
+    pyramid = _many_shards()
+    with pytest.raises(OSError, match="injected"):
+        pyramid.write(Flaky(), max_workers=2)
+    Flaky.returned = True
+    time.sleep(0.05)
+    assert Flaky.late == []
 
 
-@pytest.mark.parametrize("dtype", ["f2", "c8", "bool", ">i2"])
-def test_block_reduce_rejects_dtypes_outside_export(dtype):
-    assert np.dtype(dtype).name not in DTYPES or not np.dtype(dtype).isnative
-    with pytest.raises(TypeError, match="unsupported dtype"):
-        block_reduce(np.zeros((4, 4), dtype), (2, 2), "nearest")
-
-
-@pytest.mark.parametrize("shape", [(0, 4), (4, 0), (2, 0, 4)])
-def test_block_reduce_rejects_zero_length_axis(shape):
-    with pytest.raises(ValueError, match="zero-length axis"):
-        block_reduce(np.zeros(shape, "f4"), (1,) * (len(shape) - 2) + (2, 2), "mean")
-
-
-def test_block_reduce_fill_is_exact_in_the_array_dtype():
-    # NaN is not an integer: it used to become 0 and mask real zeros
-    a = np.array([[0, 4], [4, 4]], "i2")
-    with pytest.raises(ValueError, match="not representable"):
-        block_reduce(a, (2, 2), "mean", float("nan"))
-    with pytest.raises(ValueError, match="not representable"):
-        block_reduce(a.astype("u1"), (2, 2), "mean", -9999)
-    # an integral float fill is accepted (some files declare one on an int var)
-    assert block_reduce(a, (2, 2), "mean", 0.0)[0, 0] == 4
-    # an i64 fill past 2**53 is matched exactly, not after an f64 round trip
-    big = 2**62 + 1
-    b = np.array([[big, 4], [4, 4]], "i8")
-    assert block_reduce(b, (2, 2), "mean", big)[0, 0] == 4
-
-
-def test_block_reduce_int64_mean_exact_past_2_53():
-    big = 2**53 + 1
-    assert block_reduce(np.full((2, 2), big, "i8"), (2, 2), "mean")[0, 0] == big
-    assert block_reduce(np.full((2, 2), 2**63, "u8"), (2, 2), "max")[0, 0] == 2**63
-
-
-def test_block_reduce_rejects_0d():
-    with pytest.raises(ValueError, match="at least 1 dimension"):
-        block_reduce(np.array(1.0), [], "mean")
-
-
-@st.composite
-def nd_arrays_and_strides(draw):
-    """1-D to 6-D float arrays with NaNs and a stride per axis (<= extent).
-
-    Strides > 1 on leading axes push the kernel off its row fast path.
-    """
-    dtype = draw(st.sampled_from(["f4", "f8"]))
-    shape = draw(hnp.array_shapes(min_dims=1, max_dims=6, min_side=1, max_side=9))
-    elems = st.floats(-1e3, 1e3, width=32) | st.just(float("nan"))
-    a = draw(hnp.arrays(dtype, shape, elements=elems))
-    stride = tuple(draw(st.integers(1, min(n, 4))) for n in shape)
-    return a, stride
-
-
-@settings(deadline=None, max_examples=300)
-@given(case=nd_arrays_and_strides(), method=st.sampled_from(XR_METHODS))
-def test_block_reduce_matches_xarray_nd(case, method):
-    a, stride = case
-    got = block_reduce(a, stride, method)
-    assert got.dtype == a.dtype
-    rtol = 1e-5 if a.dtype == np.float32 else 1e-12
-    np.testing.assert_allclose(
-        got, _xr_reference(a, stride, method), rtol=rtol, atol=1e-3, equal_nan=True
-    )
-    np.testing.assert_array_equal(
-        block_reduce(a, stride, "nearest"), _nearest_reference(a, stride)
-    )
-    # few distinct values, so windows hold real majorities and ties
-    classes = np.where(np.isnan(a), a, np.round(a / 500) * 500).astype(a.dtype)
-    np.testing.assert_array_equal(
-        block_reduce(classes, stride, "mode"), _mode_reference(classes, stride)
-    )
-
-
-@st.composite
-def nd_spatial_datasets(draw):
-    """5-D/6-D spatial datasets with random values and NaNs."""
-    names = draw(
-        st.lists(
-            st.sampled_from(["time", "band", "z", "scenario", "quantile"]),
-            min_size=3,
-            max_size=4,
-            unique=True,
-        )
-    )
-    extras = {n: draw(st.integers(1, 3)) for n in names}
-    ny, nx = draw(st.integers(8, 20)), draw(st.integers(8, 20))
-    shape = (*extras.values(), ny, nx)
-    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
-    values = rng.random(shape).astype("f4")
-    values[rng.random(shape) < 0.1] = np.nan
-    ds = xr.Dataset(
-        {"v": ((*extras, "y", "x"), values)},
-        coords={"x": np.arange(nx, dtype="f8"), "y": np.arange(ny, dtype="f8")},
-    )
-    return ds.proj.assign_crs(spatial_ref="EPSG:4326")
-
-
-@settings(deadline=None, max_examples=30)
-@given(
-    ds=nd_spatial_datasets(),
-    levels=st.integers(1, 3),
-    method=st.sampled_from(XR_METHODS),
+@pytest.mark.parametrize(
+    ("budget", "level"),
+    [(4096, 0), (4096, 3), (1, 2)],
+    ids=["tile-pass", "from-memory", "level-by-level"],
 )
-def test_pyramid_nd_parity(ds, levels, method):
-    """Written >4-D levels match stepwise coarsen(boundary='trim')."""
-    store = zarr.storage.MemoryStore()
-    create_pyramid(ds, levels=levels, method=method).write(store)
-    dt = xr.open_datatree(store, engine="zarr", consolidated=False)
+def test_failure_in_any_variable_surfaces(budget, level):
+    """Not only in the last one: the store would silently lack data."""
 
-    ref = ds
-    for lvl in range(levels):
-        got = dt[str(lvl)].ds.v
-        assert got.dims == ds.v.dims
-        np.testing.assert_allclose(got.values, ref.v.values, rtol=1e-5, equal_nan=True)
-        ref = getattr(ref.coarsen(x=2, y=2, boundary="trim"), method)()
+    class Broken(MemoryStore):
+        async def set(self, key, value):
+            if key.startswith(f"{level}/v/c/"):
+                raise OSError("injected")
+            await super().set(key, value)
 
-
-INT_DTYPES = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
-
-
-def pack_oracle(x: np.ndarray, scale: float, offset: float, fill: int, dtype: str):
-    """numpy CF packing, saturating where a bare clip + cast would overflow."""
-    info = np.iinfo(dtype)
-    with np.errstate(all="ignore"):
-        q = np.round((x - offset) / scale)
-    out = np.full(x.shape, fill, dtype)
-    ok = ~np.isnan(q)
-    hi, lo = q >= float(info.max), q <= float(info.min)
-    out[ok & hi], out[ok & lo] = info.max, info.min
-    mid = ok & ~hi & ~lo
-    out[mid] = q[mid].astype(dtype)
-    return out
+    ds = raster(noise((64, 64)))
+    pyramid = create_pyramid(ds.assign(w=ds.v), levels=4)
+    for enc in pyramid.encoding.values():
+        enc["v"] = enc["w"] = {"chunks": (4, 4), "shards": (8, 8)}
+    plan = pyramid.summary(max_workers=1, max_region_bytes=budget)
+    assert plan["ram_level"] == (3 if budget > 1 else None)
+    with pytest.raises(OSError, match="injected"):
+        pyramid.write(Broken(), max_workers=1, max_region_bytes=budget)
 
 
-@pytest.mark.parametrize("out_dtype", INT_DTYPES)
-@pytest.mark.parametrize("in_dtype", ["f4", "f8"])
-def test_pack_matches_numpy(in_dtype, out_dtype):
-    info = np.iinfo(out_dtype)
-    rng = np.random.default_rng(0)
-    scale, offset, fill = 0.01, 5.0, int(info.max)
-    edges = [np.nan, np.inf, -np.inf, 1e30, -1e30, 0.0, -0.0, offset]
-    ties = offset + scale * (np.arange(-4, 5) + 0.5)
-    x = np.concatenate([edges, ties, rng.normal(0, 400, 4096)]).astype(in_dtype)
-    out = pack(x, scale, offset, fill, out_dtype)
-    assert out.dtype == np.dtype(out_dtype)
-    np.testing.assert_array_equal(out, pack_oracle(x, scale, offset, fill, out_dtype))
-    assert out[0] == fill and out[1] == info.max and out[2] == info.min
+@pytest.mark.regression("bf27b3f")
+def test_failed_tile_cancels_the_queue(monkeypatch):
+    calls = itertools.count()
 
+    def boom(*args, **kwargs):
+        if next(calls) == 0:
+            raise RuntimeError("boom")
+        time.sleep(0.001)
+        return np.zeros((8, 8), "f4")
 
-@settings(max_examples=200, deadline=None)
-@given(
-    x=hnp.arrays(
-        st.sampled_from(["f4", "f8"]),
-        hnp.array_shapes(max_dims=3, max_side=6),
-        elements={"allow_nan": True, "allow_infinity": True},
-    ),
-    scale=st.floats(1e-6, 1e6) | st.floats(-1e6, -1e-6),
-    offset=st.floats(-1e6, 1e6),
-    out_dtype=st.sampled_from(INT_DTYPES),
-)
-def test_pack_property(x, scale, offset, out_dtype):
-    fill = int(np.iinfo(out_dtype).min)
-    np.testing.assert_array_equal(
-        pack(x, scale, offset, fill, out_dtype),
-        pack_oracle(x, scale, offset, fill, out_dtype),
-    )
-
-
-def test_pack_leaves_input_alone_and_makes_no_numpy_temporary():
-    import tracemalloc
-
-    from topozarr.pyramid import Packing
-
-    base = np.random.default_rng(0).normal(0, 100, (512, 1024))
-    x = base[:, ::2]  # non-contiguous view
-    x.flags.writeable = False
-    before = x.copy()
-    p = Packing(scale=0.01, offset=0.0, fill=-32768, dtype=np.dtype("int16"))
-    tracemalloc.start()
-    out = p(x)
-    peak = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop()
-    np.testing.assert_array_equal(x, before)
-    assert out.shape == x.shape and out.dtype == np.int16
-    # the Rust buffer is not traced; any float temporary on the Python side is
-    assert peak < x.nbytes // 4
-
-
-def test_pack_rejects_unsupported_dtypes():
-    with pytest.raises(TypeError):
-        pack(np.zeros(2, "i4"), 1.0, 0.0, 0, "int16")
-    with pytest.raises(TypeError):
-        pack(np.zeros(2, "f8"), 1.0, 0.0, 0, "float32")
-    with pytest.raises(OverflowError):
-        pack(np.zeros(2, "f8"), 1.0, 0.0, 70000, "int16")
+    monkeypatch.setattr(engine, "block_reduce", boom)
+    pyramid = _many_shards()
+    assert pyramid.summary(max_workers=2)["levels"]["1"]["regions"] == 256
+    with pytest.raises(RuntimeError, match="boom"):
+        pyramid.write(MemoryStore(), max_workers=2)
+    assert next(calls) < 128
