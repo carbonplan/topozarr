@@ -5,6 +5,9 @@ description = "Lightweight multiscale zarr"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    # never imported: only here for the minimum version, because older ones hang
+    # with no error on multi-threaded writes with zarr 3.4.2
+    "icechunk>=2.4.2",
     "numpy",
     "psutil>=5.9",
     "pyproj",
@@ -31,7 +34,6 @@ tutorial = [
     "cloudpathlib[s3]",
     "h5py",
     "h5netcdf",
-    "icechunk>=1.1.19",
     "netcdf4",
     "obstore",
     "pooch",
@@ -45,7 +47,6 @@ test = [
     "boto3>=1.0",
     "dask>=2026.7.1",
     "hypothesis>=6.150.0",
-    "icechunk>=1.1.19",
     "jsonschema>=4.0",
     "moto[s3,server]>=5.0",
     "obstore>=0.9.1",
@@ -63,7 +64,6 @@ conformance = [
 docs = [
     "carbonplan-styles>=0.6",
     "dask>=2026.7.1",
-    "icechunk>=2.0.6",
     "markdown-exec>=1.12.4",
     "matplotlib>=3.11.2",
     "mkdocs-material>=9",

@@ -11,7 +11,10 @@ before anything is written:
   `as_datatree` does not support `mode`.
 - **Spatial coordinates must be 1-D** and uniformly spaced. Curvilinear grids
   (a 2-D `lat(y, x)` / `lon(y, x)`) are rejected, because each level is described
-  by [one affine transform](geozarr.md#spatial).
+  by [one affine transform](geozarr.md#spatial). Coordinates rounded to `float32`
+  are fine; Gaussian latitudes are not.
+- **No-data values** come from `_FillValue`, or `missing_value` if there is no
+  `_FillValue`. Two different values are rejected: replace one in the data first.
 - **Other dimensions** (`time`, `band`, ...) can be any number. Only Y and X
   are coarsened.
 - **Scaled integers** (stored as integers with a `scale_factor` / `add_offset`)
@@ -27,11 +30,12 @@ If you need a different grid, reproject or regrid first, then pass the result to
     `mask_and_scale=False` keeps them as integers from the start, which also
     reads less memory per tile.
 
-    Three cases are written as floats: scaled integers without a `_FillValue`,
-    `_Unsigned` variables, and integers that only have a `_FillValue` (for
-    example, WorldCover `uint8`). Open these with `mask_and_scale=False` to
-    keep the integer dtype. Written as floats, they use NaN as the missing
-    value on every level.
+    Three cases are written as floats, with NaN as the missing value on every
+    level: scaled integers without a `_FillValue`, `_Unsigned` variables, and
+    integers that only have a `_FillValue` (for example, WorldCover `uint8`).
+    Open these with `mask_and_scale=False` to keep the integer dtype, except
+    `_Unsigned` variables: their raw values have the wrong sign, so every
+    method but `nearest` rejects them.
 
 ## Progress and memory
 

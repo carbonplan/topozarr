@@ -255,7 +255,7 @@ def test_downsample_level_zarr_roundtrip(shards):
 
     with ThreadPoolExecutor(2) as ex:
         for future in downsample_level(
-            src, dst, stride=(2, 2), method="mean", executor=ex
+            src, dst, stride=(2, 2), method="mean", executor=ex, skip_fill=True
         ):
             future.result()
     want = _xr_reference(data, (2, 2), "mean").astype("f4")

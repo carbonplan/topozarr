@@ -17,13 +17,12 @@ import numpy as np
 import psutil
 import zarr
 from topozarr_core import block_reduce
-from zarr.abc.codec import BytesBytesCodec
 from zarr.codecs import BytesCodec, ShardingCodec
 
 # zarr internals used only by write_shard; if a release moves them, writes fall
 # back to zarr's own pipeline instead of breaking import
 try:
-    from zarr.codecs.sharding import MAX_UINT_64, ShardingCodecIndexLocation
+    from zarr.codecs.sharding import MAX_UINT_64
     from zarr.core.array_spec import ArraySpec
     from zarr.core.buffer import default_buffer_prototype
     from zarr.core.codec_pipeline import fill_value_or_default
@@ -135,28 +134,20 @@ def _local(region: Region, box: Region) -> Region:
 
 
 def shard_aligned_regions(
-    arr: zarr.Array,
-    region_shape: tuple[int, ...] | None = None,
-    box: Region | None = None,
+    arr: zarr.Array, box: Region | None = None
 ) -> Iterator[Region]:
     """Iterate output regions aligned to the array's shard (or chunk) grid.
 
-    ``region_shape`` overrides the grid; it must be a per-axis multiple of
-    the shard size so writes never straddle partial shards. ``box`` limits
-    iteration to part of the array; regions stay on the absolute grid, so
-    clipped edge regions still own their shards.
+    ``box`` limits iteration to part of the array; regions stay on the absolute
+    grid, so clipped edge regions still own their shards.
     """
-    if region_shape is None:
-        region_shape = arr.shards or arr.chunks
     if box is None:
         box = tuple(slice(0, n) for n in arr.shape)
-    return grid_regions(region_shape, box)
+    return grid_regions(arr.shards or arr.chunks, box)
 
 
 def _is_all_fill(block: np.ndarray, fill_value: Any) -> bool:
     """True if every element of ``block`` equals ``fill_value`` (NaN-aware)."""
-    if fill_value is None:
-        return False
     if fill_value != fill_value:  # NaN fill
         return bool(np.isnan(block).all())
     return bool((block == fill_value).all())
@@ -175,16 +166,16 @@ def _sharding(dst: zarr.Array) -> ShardingCodec | None:
         return None
 
     def plain(chain: tuple[Any, ...]) -> bool:
-        return (
-            isinstance(chain[0], BytesCodec)
-            and all(isinstance(c, BytesBytesCodec) for c in chain[1:])
-            and all(hasattr(c, "_encode_sync") for c in chain)
+        # after the bytes codec, zarr allows only bytes-to-bytes ones
+        return isinstance(chain[0], BytesCodec) and all(
+            hasattr(c, "_encode_sync") for c in chain
         )
 
     # zarr >= 3.4 can order chunks other than Morton; only Morton is encoded here
     if getattr(sc, "subchunk_write_order", "morton") != "morton":
         return None
-    if sc.index_location != ShardingCodecIndexLocation.end:
+    # an enum before zarr 3.4, a string since
+    if getattr(sc.index_location, "value", sc.index_location) != "end":
         return None
     return sc if plain(sc.codecs) and plain(sc.index_codecs) else None
 
@@ -286,7 +277,7 @@ class _Uploads:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pending: dict[int, deque[Future[None]]] = {}
-        self._left = 0
+        self._left: int
         self.done: Future[None] = Future()
 
     def add(self, upload: Future[None] | None) -> None:
@@ -328,10 +319,11 @@ def _write_regions(
     dst: zarr.Array,
     get_block: Callable[[Region], np.ndarray],
     executor: ThreadPoolExecutor,
-    on_region: Callable[[], None] | None = None,
-    timer: RegionTimer | None = None,
-    box: Region | None = None,
-    skip_fill: bool = True,
+    *,
+    on_region: Callable[[], None] | None,
+    timer: RegionTimer | None,
+    box: Region | None,
+    skip_fill: bool,
 ) -> list[Future[None]]:
     """Submit a write of every region of ``dst`` (within ``box``) via ``get_block``.
 
@@ -359,7 +351,7 @@ def _write_regions(
             on_region()
 
     uploads = _Uploads()
-    return uploads.submit(executor, one, shard_aligned_regions(dst, box=box))
+    return uploads.submit(executor, one, shard_aligned_regions(dst, box))
 
 
 def copy_region_shape(
@@ -392,18 +384,19 @@ def reduce_region(
     method: str,
     fill_value: float | int | None,
 ) -> tuple[np.ndarray, Region] | None:
-    """Reduce ``block`` (covering ``region``) by ``stride`` into a level of
-    ``shape``; None when nothing of it is left at that level."""
+    """Reduce ``block`` (covering ``region``, which starts on a window) by
+    ``stride`` into a level of ``shape``; None when nothing of it is left at
+    that level."""
     out = block_reduce(block, stride, method, fill_value)
-    # clamp: a trailing partial window yields kernel output that the trimmed
-    # level shape drops
+    # clamp: a block smaller than one window still yields a value, which the
+    # trimmed level has no room for
     region = tuple(
         slice(s.start // f, min(s.start // f + o, n))
         for s, f, o, n in zip(region, stride, out.shape, shape)
     )
     if any(r.start >= r.stop for r in region):
         return None
-    return out[tuple(slice(0, r.stop - r.start) for r in region)], region
+    return out, region
 
 
 def write_tiles(
@@ -419,7 +412,7 @@ def write_tiles(
     timer: RegionTimer | None = None,
     pack: Callable[[np.ndarray], np.ndarray] | None = None,
     box: Region | None = None,
-    skip_fill: bool = True,
+    skip_fill: bool,
     ram: np.ndarray | None = None,
     ram_steps: Sequence[tuple[tuple[int, ...], tuple[int, ...]]] = (),
     ram_box: Region | None = None,
@@ -486,9 +479,7 @@ def write_tiles(
         ram[_local(region, ram_box)] = block
 
     uploads = _Uploads()
-    return uploads.submit(
-        executor, one, shard_aligned_regions(dsts[0], tile_shape, box)
-    )
+    return uploads.submit(executor, one, grid_regions(tile_shape, box))
 
 
 def downsample_level(
@@ -502,7 +493,7 @@ def downsample_level(
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
     box: Region | None = None,
-    skip_fill: bool = True,
+    skip_fill: bool,
 ) -> list[Future[None]]:
     """Block-reduce ``src`` into ``dst`` by integer ``stride`` per axis.
 
@@ -548,7 +539,7 @@ def write_block(
     box: Region,
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
-    skip_fill: bool = True,
+    skip_fill: bool,
 ) -> list[Future[None]]:
     """Write ``block``, the ``box`` part of ``dst`` held in memory, shard by shard."""
     return _write_regions(

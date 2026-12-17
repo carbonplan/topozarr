@@ -4,6 +4,62 @@
 
 ### Fixed
 
+- A float variable with a `_FillValue` attribute (such as a DEM with `-9999.0`)
+  wrote a store that `xr.open_zarr` could not open. The attribute is now stored
+  the way xarray stores it; the array's own `fill_value` is unchanged. To repair
+  a store you already have, rewrite the attribute on each level:
+
+    ```python
+    from xarray.backends.zarr import FillValueCoder
+
+    for level in range(levels):
+        arr = zarr.open_array(store, path=f"{level}/elevation")
+        arr.attrs["_FillValue"] = FillValueCoder.encode(-9999.0, arr.dtype)
+    ```
+
+    Until then, `append_dim` and `region` refuse the store and name this repair.
+
+- `missing_value` now counts as no data when `_FillValue` is absent. Before, a
+  file opened with `mask_and_scale=False` had the sentinel averaged into its
+  coarser levels. If both are declared and differ, `create_pyramid` raises.
+  A store built from such a file by 0.4.3 or earlier now refuses appends, because
+  its coarser levels may be wrong: rebuild it with `mode="w"`.
+- `_Unsigned` integers opened with `mask_and_scale=False` were coarsened with the
+  wrong sign: 200 counted as -56. `create_pyramid` now raises for every method
+  but `nearest`; open them with `mask_and_scale=True`.
+- A `missing_value` of NaN or infinity no longer makes `zarr.json` invalid JSON,
+  which browsers cannot read. It is stored as `_FillValue` instead.
+- Sentinels are rounded to the variable's dtype, so `1e20` on `float32` data is
+  masked when the store is opened.
+- Global grids with `float32` coordinates (ERA5-Land, IMERG, CHIRPS, GEBCO) are
+  no longer rejected as "not uniformly spaced". The pixel size is now measured
+  from end to end rather than from the first step, which could put the far edge
+  of such a grid many pixels off.
+- A `_FillValue` the dtype cannot hold, and a coordinate that never changes, now
+  raise in `create_pyramid`. The first used to raise from `write`, after
+  `mode="w"` had already emptied an existing store.
+- `append_dim` and `region` accept variables that have only the time dimension
+  and are scaled or have a fill value. Xarray used to refuse them. 64-bit
+  integers are still refused, because decoding them to floats would round them.
+- `create_pyramid` and `recommend_encoding` no longer fail with a `zip()` error
+  on one step of a larger array, such as `ds.isel(time=0)` of a store opened
+  with `chunks=None`. A transposed store is now read by whole chunks too.
+- Appending zero new steps raises an error that names the empty variable, instead
+  of a `ZeroDivisionError`.
+- `mode="w"` with only some `levels` now refuses to empty an existing Zarr v2
+  store too. Before, it only protected v3 stores.
+
+### Changed
+
+- Icechunk 2.4.2 or later is now installed with `topozarr`, which does not import
+  it. The minimum is there because zarr 3.4.2 with an older Icechunk (seen with
+  2.0.6 and 2.3.1) hangs without an error when several threads write, as `write`
+  does.
+
+## 0.4.3
+
+### Fixed
+
 - Appending twice to a store with consolidated metadata overwrote the first
   append. `write` now ignores consolidated metadata and drops it; run
   `zarr.consolidate_metadata` again afterwards if you use it.

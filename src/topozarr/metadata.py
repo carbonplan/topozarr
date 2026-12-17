@@ -146,8 +146,9 @@ def create_level_encoding(
     y_dim: str,
     target_chunk_bytes: int = DEFAULT_CHUNK_BYTES,
     chunks_per_shard: ChunksPerShard | None = DEFAULT_CHUNKS_PER_SHARD,
-    source_chunk_sizes: dict[str, int] | None = None,
-    flex_cps: bool = True,
+    *,
+    source_chunk_sizes: dict[str, int] | None,
+    flex_cps: bool,
     level_chunks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     spatial_vars = {
@@ -202,9 +203,9 @@ def _create_var_encoding(
     y_dim: str,
     target_chunk_bytes: int,
     chunks_per_shard: ChunksPerShard | None,
-    source_chunk_sizes: dict[str, int] | None = None,
-    flex_cps: bool = True,
-    level_chunks: dict[str, int] | None = None,
+    source_chunk_sizes: dict[str, int] | None,
+    flex_cps: bool,
+    level_chunks: dict[str, int] | None,
 ) -> dict[str, Any]:
     itemsize = da.dtype.itemsize
     ideal_chunk = get_ideal_dim(itemsize, target_chunk_bytes)
@@ -268,7 +269,7 @@ def _create_var_encoding(
             nonspatial_idx,
             itemsize,
             target_chunk_bytes,
-            min(effective_cps) if effective_cps else chunks_per_shard,
+            min(effective_cps),
         )
         # a shard must divide the source block for a dask write (safe_chunks)
         for i in nonspatial_idx:
@@ -349,8 +350,8 @@ def recommend_encoding(
 
     Raises:
         ValueError: If ``chunks_per_shard`` is not a power of 2 in the range
-            1–32, ``x_dim`` or ``y_dim`` is not a dimension of ``ds``, or no
-            data variable has both spatial dimensions.
+            1–32, ``x_dim`` or ``y_dim`` is not a dimension of ``ds``, no
+            data variable has both spatial dimensions, or one is empty.
 
     Examples:
         ```python
@@ -377,6 +378,9 @@ def recommend_encoding(
     if chunks_per_shard is not None:
         validate_chunks_per_shard(chunks_per_shard)
     validate_spatial_dims(ds, x_dim, y_dim, action="encode")
+    for name, da in ds.data_vars.items():
+        if {x_dim, y_dim} & set(da.dims) and da.size == 0:
+            raise ValueError(f"variable {name!r} is empty: {dict(da.sizes)}")
 
     return create_level_encoding(
         ds,
@@ -394,49 +398,44 @@ def is_dask(ds: xr.Dataset) -> bool:
     return any(da.chunks is not None for da in ds.data_vars.values())
 
 
-def _coord_resolution(values: np.ndarray, dim: str, fallback: float | None) -> float:
-    """Spacing of a 1-D coordinate array; raises on non-uniform spacing.
-
-    A single-element coordinate (a fully coarsened dimension) carries no
-    spacing information, so ``fallback`` (derived from the level-0 resolution)
-    is required in that case.
-    """
-    if len(values) > 1:
-        diffs = np.diff(values.astype("float64"))
-        if not np.allclose(diffs, diffs[0], rtol=1e-5):
-            raise ValueError(
-                f"coordinate {dim!r} is not uniformly spaced; "
-                "topozarr requires a regular grid"
-            )
-        return float(diffs[0])
-    if fallback is None:
+def _coord_resolution(values: np.ndarray, dim: str) -> float:
+    """Spacing of a 1-D coordinate array; raises on non-uniform spacing."""
+    if len(values) < 2:
         raise ValueError(
             f"cannot infer resolution of coordinate {dim!r} from a single value; "
             "a size-1 dimension carries no spacing. Use recommend_encoding() for "
             "chunk/shard encoding, which needs no georeference."
         )
-    return fallback
+    v = values.astype("float64")
+    # end to end: the rounding of one step would add up over the whole axis
+    step = float((v[-1] - v[0]) / (len(v) - 1))
+    diffs = np.diff(v)
+    uniform = np.allclose(diffs, diffs[0])
+    if not uniform and (v.astype("float32") == v).all():
+        # float32 degrees: steps look uneven, positions are a rounding off the line
+        off = np.abs(v - (v[0] + step * np.arange(len(v)))).max()
+        rounding = 2 * np.finfo("float32").eps * np.abs(v).max()
+        uniform = off <= min(rounding, 0.1 * abs(step))
+    if not uniform or step == 0:
+        raise ValueError(
+            f"coordinate {dim!r} is not uniformly spaced; "
+            "topozarr requires a regular grid"
+        )
+    return step
 
 
-def _get_affine_transform(
-    ds: xr.Dataset,
-    x_dim: str,
-    y_dim: str,
-    fallback_res: tuple[float, float] | None = None,
-) -> list[float]:
+def _get_affine_transform(ds: xr.Dataset, x_dim: str, y_dim: str) -> list[float]:
     """Extract 6-element affine transform [a, b, c, d, e, f] from coordinate arrays.
 
     Follows Rasterio/spatial: convention: x = a*col + b*row + c, y = d*col + e*row + f,
     where (0, 0) is the top-left corner of the top-left pixel.
 
-    Coordinates must be uniformly spaced. ``fallback_res`` supplies the
-    (x, y) resolution for length-1 dimensions, which have no measurable
-    spacing of their own.
+    Coordinates must be uniformly spaced.
     """
     x = ds[x_dim].values
     y = ds[y_dim].values
-    x_res = _coord_resolution(x, x_dim, fallback_res[0] if fallback_res else None)
-    y_res = _coord_resolution(y, y_dim, fallback_res[1] if fallback_res else None)
+    x_res = _coord_resolution(x, x_dim)
+    y_res = _coord_resolution(y, y_dim)
     c = float(x[0]) - 0.5 * x_res  # x-coordinate of top-left pixel corner
     f = float(y[0]) - 0.5 * y_res  # y-coordinate of top-left pixel corner
     return [x_res, 0.0, c, 0.0, y_res, f]
@@ -549,20 +548,15 @@ def create_multiscale_metadata(
         # translation is 0: levels share the spatial:transform corner origin
         # (spatial README, "Usage with multiscales").
         step = factors[level] // factors[level - 1]
-        s = [float(step) if (level > 0 and d in spatial_dims) else 1.0 for d in ds.dims]
+        s = [float(step) if d in spatial_dims else 1.0 for d in ds.dims]
         return {"scale": s, "translation": [0.0] * len(ds.dims)}
 
     def get_level_spatial_attrs(level: int) -> dict[str, Any]:
         level_ds = level_datasets[level]
-        # real coords drive the transform for multi-element dims; length-1 dims
-        # fall back to level-0 resolution * cumulative factor for this level
-        fallback = (
-            root_transform[0] * factors[level],
-            root_transform[4] * factors[level],
-        )
-        level_transform = _get_affine_transform(
-            level_ds, x_dim, y_dim, fallback_res=fallback
-        )
+        # levels share the top-left corner; only the pixel grows
+        x_res, _, c, _, y_res, f = root_transform
+        factor = factors[level]
+        level_transform = [x_res * factor, 0.0, c, 0.0, y_res * factor, f]
         level_shape = [int(level_ds.sizes[y_dim]), int(level_ds.sizes[x_dim])]
         return {"spatial:transform": level_transform, "spatial:shape": level_shape}
 

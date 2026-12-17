@@ -130,8 +130,8 @@ def build_level_templates(
 def _resolve_factors(
     levels: int | Literal["auto"] | None,
     factors: list[int] | None,
-    min_size: int = 0,
-    min_dim: int = 256,
+    min_size: int,
+    min_dim: int,
 ) -> list[int]:
     """Validate the levels/factors inputs and return cumulative downsample factors.
 
@@ -205,6 +205,75 @@ def _packing(da: xr.DataArray) -> Packing | None:
 def _repack(da: xr.DataArray) -> xr.DataArray:
     p = _packing(da)
     return da if p is None else p.repack(da)
+
+
+def _fill(da: xr.DataArray) -> float | int | None:
+    """The one value of ``da`` that means "no data".
+
+    ``_FillValue``, else ``missing_value``, else NaN for floats (matches xarray's
+    zarr default and lets the engine skip all-fill regions).
+
+    An encoding ``_FillValue`` describes the stored form: xarray has already
+    decoded it to NaN in a float variable, so using it would leave level 0
+    holding NaN under a different declared fill. Next to scale_factor/add_offset
+    it is also in packed space and may collide with a valid decoded value.
+    """
+    floating = da.dtype.kind == "f"
+    declared = dict(da.attrs)
+    if not floating and not {"scale_factor", "add_offset"} & da.encoding.keys():
+        declared |= da.encoding
+
+    fill = missing = np.nan if floating else None
+    if (value := declared.get("_FillValue")) is not None:
+        fill = _in_dtype(value, da.dtype)
+        if fill is None:
+            raise ValueError(
+                f"variable {da.name!r}: fill value {value!r} does not fit its "
+                f"dtype {da.dtype}. Fix or drop its _FillValue first."
+            )
+    if (value := declared.get("missing_value")) is not None:
+        if np.size(value) > 1:
+            raise ValueError(
+                f"variable {da.name!r} has more than one missing_value ({value!r}); "
+                "replace them with a single _FillValue first"
+            )
+        # a value the dtype cannot hold is never in the data
+        missing = _in_dtype(value, da.dtype)
+    if missing is None or missing != missing:
+        return fill
+    if fill is None or fill != fill:  # NaN is skipped whatever the fill
+        return missing
+    if da.dtype.type(fill) != da.dtype.type(missing):
+        raise ValueError(
+            f"variable {da.name!r} has _FillValue {fill!r} and missing_value "
+            f"{missing!r}; replace one with the other in the data first"
+        )
+    return fill
+
+
+def _in_dtype(value: Any, dtype: np.dtype[Any]) -> float | int | None:
+    """A declared fill as ``dtype`` stores it, or None if it cannot."""
+    array = np.asarray(value)
+    if array.size != 1 or array.dtype.kind not in "iuf":
+        return None
+    number = array.item()
+    if dtype.kind not in "iu":
+        with np.errstate(over="ignore"):  # a float64 sentinel is inf in float32
+            return dtype.type(number).item()
+    info = np.iinfo(dtype)
+    fits = number % 1 == 0 and info.min <= number <= info.max
+    return int(number) if fits else None
+
+
+def _round_sentinels(da: xr.DataArray) -> xr.DataArray:
+    """Declared sentinels in the variable's own dtype: readers compare exactly,
+    and 1e20 is not a float32."""
+    rounded = {
+        key: value
+        for key in ("_FillValue", "missing_value")
+        if (value := _in_dtype(da.attrs.get(key), da.dtype)) is not None
+    }
+    return da.assign_attrs(rounded)
 
 
 def create_pyramid(
@@ -282,7 +351,8 @@ def create_pyramid(
             dimension of ``ds``, no data variable has both spatial
             dimensions, a coordinate is 2-D over the spatial dims
             (curvilinear grids are not supported), or a variable over a
-            spatial dim has a non-numeric dtype.
+            spatial dim has a non-numeric dtype or an undecoded ``_Unsigned``
+            flag.
 
     Examples:
         ```python
@@ -329,6 +399,14 @@ def create_pyramid(
                 "spatial dim; neither coarsening path can reduce it. Drop it first: "
                 f"ds.drop_vars([{str(name)!r}])"
             )
+        # 200 stored as int8 is -56; only nearest neither compares nor adds it
+        flag = {"i": "true", "u": "false"}.get(da.dtype.kind)
+        if flag and da.attrs.get("_Unsigned") == flag and method != "nearest":
+            raise ValueError(
+                f"variable {name!r} has dtype {da.dtype} but _Unsigned={flag!r}, so "
+                f"{method!r} would misread its values. Open it with "
+                "mask_and_scale=True, or use method='nearest'"
+            )
     # spatial packed vars stay decoded in the source and are packed per tile at
     # write; planning sees a placeholder with the packed dtype/attrs
     packing = {
@@ -337,7 +415,13 @@ def create_pyramid(
         if {x_dim, y_dim} & set(da.dims) and (p := _packing(da)) is not None
     }
     source = ds.assign(
-        {n: _repack(da) for n, da in ds.data_vars.items() if str(n) not in packing}
+        {
+            n: _round_sentinels(_repack(da))
+            if {x_dim, y_dim} & set(da.dims)
+            else _repack(da)
+            for n, da in ds.data_vars.items()
+            if str(n) not in packing
+        }
     )
     # root-only geozarr attrs (e.g. from a prior ETL) would go stale on every level
     source.attrs = strip_geozarr_attrs(source.attrs)
@@ -391,20 +475,11 @@ def create_pyramid(
         layer_hints=layer_hints,
     )
 
-    # _FillValue if declared; else NaN for floats (matches xarray's zarr
-    # default and lets the engine skip all-fill regions). An encoding
-    # _FillValue describes the stored form: xarray has already decoded it to
-    # NaN in a float variable, so using it would leave level 0 holding NaN
-    # under a different declared fill. Next to scale_factor/add_offset it is
-    # also in packed space and may collide with a valid decoded value.
-    def _fill(da: xr.DataArray) -> float | int | None:
-        floating = np.issubdtype(da.dtype, np.floating)
-        default = da.attrs.get("_FillValue", np.nan if floating else None)
-        if floating or {"scale_factor", "add_offset"} & da.encoding.keys():
-            return default
-        return da.encoding.get("_FillValue", default)
-
-    fill_values = {str(name): _fill(da) for name, da in ds.data_vars.items()}
+    fill_values = {
+        str(name): _fill(da)
+        for name, da in ds.data_vars.items()
+        if {x_dim, y_dim} & set(da.dims)
+    }
 
     return Pyramid(
         source=source,

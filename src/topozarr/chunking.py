@@ -188,4 +188,10 @@ def source_chunks(da: xr.DataArray) -> tuple[int, ...] | None:
     if da.chunks is not None:  # dask
         return tuple(c[0] for c in da.chunks)
     enc = da.encoding.get("chunks")  # zarr/icechunk backend
-    return tuple(enc) if enc is not None else None
+    if enc is None:
+        return None
+    # isel and transpose change the dims but not "chunks"; these are kept by name
+    named = da.encoding.get("preferred_chunks", {})
+    if all(d in named for d in da.dims):
+        return tuple(named[d] for d in da.dims)
+    return tuple(enc) if len(enc) == da.ndim else None

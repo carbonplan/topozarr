@@ -77,11 +77,10 @@ def test_non_uniform_factors(create_dataset):
 def test_region_bytes_scales_with_step(create_dataset):
     ds = create_dataset(nx=64, ny=64)
     pyramid = create_pyramid(ds, factors=[1, 4])
-    max_rb = 1 << 30
-    region = pyramid._region_shape(1, "elevation", max_rb)
+    region = pyramid._region_shape(1, "elevation")
     out_bytes = int(np.prod(region)) * ds.elevation.dtype.itemsize
     # step=4 -> input block is 4*4 = 16x the output region
-    assert pyramid._region_bytes(1, "elevation", max_rb) == out_bytes * 16
+    assert pyramid._region_bytes(1, "elevation") == out_bytes * 16
 
 
 def test_single_level_factors(create_dataset):
