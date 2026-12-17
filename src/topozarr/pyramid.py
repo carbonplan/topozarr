@@ -18,6 +18,7 @@ import zarr.errors
 import zarr.storage
 from pyproj import CRS
 from topozarr_core import DTYPES, METHODS, pack
+from xarray.backends.zarr import FillValueCoder
 
 from .chunking import source_chunks
 from .engine import (
@@ -135,17 +136,14 @@ class Packing:
             data = self(da.values)
         packed = da.copy(data=data)
         packed.attrs = {**da.attrs, **self.attrs}
-        packed.encoding = {
-            k: v for k, v in da.encoding.items() if k in ("chunks", "preferred_chunks")
-        }
+        packed.encoding = {k: v for k, v in da.encoding.items() if k == "chunks"}
         return packed
 
     def placeholder(self, da: xr.DataArray) -> xr.DataArray:
         """Zero-cost stand-in with the packed dtype/attrs, for planning only."""
         out = da.copy(data=np.broadcast_to(np.zeros(1, self.dtype), da.shape))
         out.attrs = {**da.attrs, **self.attrs}
-        chunks = source_chunks(da)
-        out.encoding = {"chunks": chunks} if chunks is not None else {}
+        out.encoding = {"chunks": source_chunks(da)}
         return out
 
 
@@ -176,6 +174,16 @@ def _check_georeference(
             raise ValueError(f"x/y grid differs: last {d!r} store {end}, source {want}")
 
 
+def _decoded(name: str, var: xr.Variable) -> xr.Variable:
+    """``var`` without scaling or a fill value in its attrs. An append encodes
+    it the way the store does, and xarray refuses attrs that say it twice."""
+    keys = {"scale_factor", "add_offset", "_FillValue", "missing_value"}
+    # floats would round 64-bit integers: left for xarray to refuse
+    if not keys & var.attrs.keys() or var.dtype in ("i8", "u8"):
+        return var
+    return xr.conventions.decode_cf_variable(name, var, decode_times=False)
+
+
 def _check_values_fit(
     name: str, new: xr.Variable, stored: xr.Variable, dtype: np.dtype[Any]
 ) -> None:
@@ -199,8 +207,6 @@ def _check_values_fit(
     saved = xr.conventions.encode_cf_variable(var, name=name)
     if is_time:
         saved.attrs["units"] = units
-    with np.errstate(invalid="ignore"):
-        saved = saved.copy(data=saved.values.astype(dtype))
     read = xr.conventions.decode_cf_variable(
         name,
         saved,
@@ -304,42 +310,17 @@ class Pyramid:
             for d, n in zip(da.dims, da.shape)
         )
 
-    def _region_shape(
-        self, lvl: int, name: str, max_region_bytes: int
-    ) -> tuple[int, ...]:
-        """Region shape used to stream one variable of one level."""
-        template_da = self.level_templates[lvl][name]
+    def _region_shape(self, lvl: int, name: str) -> tuple[int, ...]:
+        """Region shape used to stream one variable of one coarsened level."""
         enc = self.encoding[f"/{lvl}"][name]
-        shard = tuple(enc.get("shards") or enc["chunks"])
-        if lvl > 0:
-            return shard
-        return copy_region_shape(
-            shard,
-            template_da.shape,
-            template_da.dtype.itemsize,
-            source_chunks(self.source[name]),
-            max_region_bytes,
-        )
+        return tuple(enc.get("shards") or enc["chunks"])
 
-    def _region_bytes(self, lvl: int, name: str, max_region_bytes: int) -> int:
-        """Approximate bytes held in memory per in-flight region."""
-        template_da = self.level_templates[lvl][name]
-        region = self._region_shape(lvl, name, max_region_bytes)
-        nbytes = math.prod(region) * template_da.dtype.itemsize
-        if lvl > 0:
-            # the input block is the output region scaled by the per-step stride
-            # along each spatial axis the variable carries (step*step for a
-            # 2-D coarsening window, step for a variable over one spatial dim)
-            step = self._step(lvl)
-            nbytes *= step ** sum(
-                d in (self.x_dim, self.y_dim) for d in template_da.dims
-            )
-        return nbytes
-
-    def _region_count(self, lvl: int, name: str, max_region_bytes: int) -> int:
-        return count_regions(
-            self._region_shape(lvl, name, max_region_bytes), self._box(lvl, name)
-        )
+    def _region_bytes(self, lvl: int, name: str) -> int:
+        """Bytes one in-flight region of a coarsened level reads: the output
+        region scaled by the stride of each axis."""
+        itemsize = self.level_templates[lvl][name].dtype.itemsize
+        shape = self._region_shape(lvl, name) + self._stride(lvl, name)
+        return math.prod(shape) * itemsize
 
     def _read_itemsize(self, name: str) -> int:
         """Peak bytes per element of a level-0 tile: a packed variable is
@@ -370,10 +351,7 @@ class Pyramid:
             return out
         # a partial write starts mid-array: clamping to the source length would
         # leave tiles off the shard grid, so two tiles could share a shard
-        return tuple(
-            math.ceil(o / g) * g if dim == self._partial.dim else o
-            for o, g, dim in zip(out, grid, da0.dims)
-        )
+        return tuple(math.ceil(o / g) * g for o, g in zip(out, grid))
 
     def _tile_bytes(self, name: str, tile: tuple[int, ...]) -> int:
         """Peak bytes of one level-0 tile, clipped to the written box."""
@@ -394,7 +372,7 @@ class Pyramid:
         each tile fits ``max_region_bytes``, and there are at least as many
         tiles as workers. Returns -1 when level 0 is not written.
         """
-        if not coarsened_vars or 0 not in write_levels:
+        if 0 not in write_levels:
             return -1, {}
         top = 0
         while top + 1 in write_levels:
@@ -429,9 +407,9 @@ class Pyramid:
     ) -> int | None:
         """First level above ``tile_k`` whose arrays fit twice
         ``max_region_bytes`` and that every tile reduces into without its
-        windows crossing a tile edge; None when no such level exists or a
-        level above ``tile_k`` is not being written."""
-        if tile_k < 0 or not set(range(tile_k + 1, self.levels)) <= set(write_levels):
+        windows crossing a tile edge; None when no such level exists or some
+        level is not being written."""
+        if tile_k < 0 or len(write_levels) < self.levels:
             return None
         for m in range(tile_k + 1, self.levels):
             aligned = all(
@@ -517,7 +495,7 @@ class Pyramid:
                     "nbytes": da.size * da.dtype.itemsize,
                 }
             entry: dict[str, Any] = {"arrays": arrays}
-            if coarsened_vars and lvl >= tile_k:
+            if lvl >= tile_k:
                 if lvl == tile_k:
                     shapes = tiles
                     counts = [
@@ -528,17 +506,13 @@ class Pyramid:
                         self._tile_bytes(name, tile) for name, tile in tiles.items()
                     )
                 else:
-                    shapes = {
-                        n: self._region_shape(lvl, n, max_region_bytes)
-                        for n in coarsened_vars
-                    }
+                    shapes = {n: self._region_shape(lvl, n) for n in coarsened_vars}
                     counts = [
-                        self._region_count(lvl, n, max_region_bytes)
-                        for n in coarsened_vars
+                        count_regions(shape, self._box(lvl, n))
+                        for n, shape in shapes.items()
                     ]
                     region_bytes = max(
-                        self._region_bytes(lvl, n, max_region_bytes)
-                        for n in coarsened_vars
+                        self._region_bytes(lvl, n) for n in coarsened_vars
                     )
                 workers = max_workers or default_max_workers(region_bytes)
                 entry.update(
@@ -683,7 +657,7 @@ class Pyramid:
             # mode="w" truncates the store, so a partial write over existing
             # data would silently delete the levels not being rewritten
             try:
-                zarr.open_group(store, mode="r", zarr_format=3)
+                zarr.open_group(store, mode="r")  # of any zarr format
                 has_root = True
             except (FileNotFoundError, zarr.errors.GroupNotFoundError):
                 has_root = False
@@ -776,8 +750,6 @@ class Pyramid:
                 if lvl == 0 or lvl > tile_k:
                     t_level = perf_counter()
                     timer = RegionTimer() if stats else None
-                if not coarsened_vars:
-                    continue
                 if lvl <= tile_k:
                     for name in coarsened_vars:
                         tile_dsts[name].append(dsts[lvl][name])
@@ -884,10 +856,10 @@ class Pyramid:
         coarsened_vars = self._coarsened_vars()
         template = self.level_templates[lvl]
         # coords + non-spatial vars + level attrs via xarray
-        side = template.drop_vars(coarsened_vars, errors="ignore")
+        side = template.drop_vars(coarsened_vars)
         p = self._partial
         if p is None:
-            level_enc = self.encoding.get(f"/{lvl}", {})
+            level_enc = self.encoding[f"/{lvl}"]
             side.to_zarr(
                 store,
                 group=str(lvl),
@@ -1054,9 +1026,20 @@ class Pyramid:
         for lvl, template in self.level_templates.items():
             if str(lvl) not in root:
                 raise ValueError(f"store has no level {lvl}")
+            arrays = dict(cast(zarr.Group, root[str(lvl)]).arrays())
+            for n, a in arrays.items():
+                old_fill = a.attrs.get("_FillValue")
+                if a.dtype.kind == "f" and isinstance(old_fill, (int, float)):
+                    raise ValueError(
+                        f"store array '{lvl}/{n}' has the plain number {old_fill!r} as "
+                        "its _FillValue attribute, as topozarr 0.4.3 and earlier wrote "
+                        "it, and xarray cannot open that. Repair it on every level: "
+                        "arr.attrs['_FillValue'] = xarray.backends.zarr.FillValueCoder"
+                        f".encode({old_fill!r}, arr.dtype)"
+                    )
             in_store = {
                 n
-                for n, a in cast(zarr.Group, root[str(lvl)]).arrays()
+                for n, a in arrays.items()
                 if dim in (getattr(a.metadata, "dimension_names", None) or ())
             }
             in_source = {str(n) for n, v in template.variables.items() if dim in v.dims}
@@ -1096,7 +1079,15 @@ class Pyramid:
                     detail = "; ".join(
                         f"{k}: store {g!r}, pyramid {w!r}" for k, (g, w) in bad.items()
                     )
-                    raise ValueError(f"store array {path!r} does not match ({detail})")
+                    hint = (
+                        "; its coarser levels may have averaged no-data values: "
+                        "rebuild the store with mode='w'"
+                        if "fill_value" in bad
+                        else ""
+                    )
+                    raise ValueError(
+                        f"store array {path!r} does not match ({detail}){hint}"
+                    )
                 lengths.add(arr.shape[axis])
                 encoding[f"/{lvl}"][name] = {
                     **encoding[f"/{lvl}"][name],
@@ -1126,14 +1117,29 @@ class Pyramid:
                     "append only later steps, use region= to rewrite stored ones"
                 )
 
-        for v, var in self.source.variables.items():
-            if dim in var.dims and v not in names:
-                dtype = cast(zarr.Array, root[f"0/{v}"]).dtype
-                _check_values_fit(str(v), var, stored[v].variable, dtype)
+        side = {
+            v: _decoded(str(v), var)
+            for v, var in self.source.variables.items()
+            if dim in var.dims and v not in names
+        }
+        for v, var in side.items():
+            dtype = cast(zarr.Array, root[f"0/{v}"]).dtype
+            _check_values_fit(str(v), var, stored[v].variable, dtype)
+        templates = {}
+        for lvl, template in self.level_templates.items():
+            templates[lvl] = template.copy()
+            for v, var in side.items():
+                if var is not self.source.variables[v]:
+                    templates[lvl][v] = var  # every level holds the same values
 
         # the same CRS, but maybe spelled differently: keep the store's spelling
         crs = {k: root_attrs[k] for k in ("proj:code", "proj:wkt2") if k in root_attrs}
-        plan = replace(self, encoding=encoding, attrs={**self.attrs, **crs})
+        plan = replace(
+            self,
+            encoding=encoding,
+            attrs={**self.attrs, **crs},
+            level_templates=templates,
+        )
         plan._partial = _Partial(dim, length if sel is None else sel.start, sel is None)
         return plan
 
@@ -1151,9 +1157,20 @@ class Pyramid:
         fill = _to_python(self.fill_values.get(name))
 
         attrs = _to_python(dict(template_da.attrs))
+        missing = np.asarray(attrs.get("missing_value"))
+        if missing.dtype.kind == "f" and not np.isfinite(missing).all():
+            # not valid JSON, so browsers would refuse the store
+            del attrs["missing_value"]
+            if template_da.dtype.kind == "f":  # an integer never equals it
+                attrs["_FillValue"] = fill
+        if "_FillValue" in attrs and template_da.dtype.kind == "f":
+            # xarray's own spelling; it cannot open a store with a plain number
+            attrs["_FillValue"] = FillValueCoder.encode(
+                attrs["_FillValue"], template_da.dtype
+            )
+        # never empty: the CRS is one
         extra_coords = [str(c) for c in source_da.coords if c not in source_da.dims]
-        if extra_coords:
-            attrs["coordinates"] = " ".join(extra_coords)
+        attrs["coordinates"] = " ".join(extra_coords)
 
         enc = self.encoding[f"/{lvl}"][name]
         # codecs set on pyramid.encoding; absent keys keep zarr's "auto" defaults
@@ -1185,14 +1202,9 @@ class Pyramid:
         return fill
 
     def _is_coarsened(self, da: xr.DataArray) -> bool:
-        """True for numeric variables a coarsen actually touches.
-
-        Variables over neither spatial dim pass through unchanged, and a
-        non-numeric one (labels, datetimes) cannot be promoted to f8 at all.
-        """
-        return bool({self.x_dim, self.y_dim} & set(da.dims)) and np.issubdtype(
-            da.dtype, np.number
-        )
+        """True for variables a coarsen actually touches; ``create_pyramid`` only
+        lets numeric ones through. The rest pass through unchanged."""
+        return bool({self.x_dim, self.y_dim} & set(da.dims))
 
     def _prepare(self, ds: xr.Dataset) -> xr.Dataset:
         """Mask fill values to NaN and promote to f8 before coarsening.
@@ -1320,8 +1332,8 @@ class Pyramid:
 
         Values match [write][topozarr.pyramid.Pyramid.write] exactly, source
         dtype and ``_FillValue`` included, at the cost of an ``f8`` intermediate
-        through each coarsen. The exception is an ``f8`` source, where the two
-        differ by under 1 ULP on `mean`/`sum` (window summation order).
+        through each coarsen. The exception is an ``f8`` source, where `mean` and
+        `sum` can differ in the last digits (window summation order).
         CF-packed sources come back packed (integer dtype, ``scale_factor`` /
         ``add_offset`` in attrs), matching ``write``; a packed source that is
         not Dask-backed is loaded whole.

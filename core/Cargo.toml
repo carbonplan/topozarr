@@ -20,5 +20,8 @@ numpy = "0.28"
 ndarray = { version = "0.17", features = ["rayon"] }
 rayon = "1"
 
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }
+
 [profile.release]
 lto = true
