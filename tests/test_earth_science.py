@@ -478,6 +478,7 @@ def test_flat_metadata_places_a_dataset_like_its_pyramid(grid):
     flat = attach_geozarr_metadata(ds)
     assert ds.attrs == {"title": "keep"}
     root = create_pyramid(ds, levels=2).attrs
+    root = root | root["multiscales"]["layout"][0]
     same = [k for k in root if k.startswith(("spatial:", "proj:"))]
     assert len(same) == 7
     assert {k: flat.attrs[k] for k in same} == {k: root[k] for k in same}

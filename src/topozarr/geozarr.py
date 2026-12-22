@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import xarray as xr
 
-from .metadata import ZarrLayerVarConfig, create_geozarr_metadata, get_crs
+from .metadata import (
+    ZarrLayerVarConfig,
+    create_geozarr_metadata,
+    get_crs,
+    strip_geozarr_attrs,
+)
 
 
 def attach_geozarr_metadata(
@@ -22,5 +27,5 @@ def attach_geozarr_metadata(
         crs = get_crs(ds)
     attrs = create_geozarr_metadata(ds, x_dim, y_dim, crs, layer_hints)
     out = ds.copy()
-    out.attrs = {**ds.attrs, **attrs}
+    out.attrs = {**strip_geozarr_attrs(ds.attrs, keep_hints=True), **attrs}
     return out

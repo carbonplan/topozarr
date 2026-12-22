@@ -4,6 +4,24 @@
 
 ### Fixed
 
+- `proj:code` held a whole WKT string when the CRS was given as WKT or has no
+  registered code, which the proj convention does not allow. It is now the code
+  when there is one (`EPSG:32610` for UTM zone 10N given as WKT), and is left out
+  otherwise. `proj:wkt2` is always written. Appending to an older store corrects it.
+
+### Changed
+
+- The root of a pyramid no longer has `spatial:transform` and `spatial:shape`,
+  which v1.0 of the spatial convention will forbid there. Each level still has
+  them, in its group and in the `multiscales` layout. Code that reads
+  `pyramid.attrs["spatial:transform"]` should read
+  `pyramid.attrs["multiscales"]["layout"][0]["spatial:transform"]`. Flat datasets
+  from `attach_geozarr_metadata` are unchanged.
+
+## 0.4.4
+
+### Fixed
+
 - A float variable with a `_FillValue` attribute (such as a DEM with `-9999.0`)
   wrote a store that `xr.open_zarr` could not open. The attribute is now stored
   the way xarray stores it; the array's own `fill_value` is unchanged. To repair

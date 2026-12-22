@@ -14,8 +14,9 @@ In the store, the root group describes the whole pyramid. Each level group
 repeats `proj:code`, `proj:wkt2`, `spatial:dimensions`, `spatial:registration`,
 and `zarr_conventions`, and carries its own `spatial:transform` and
 `spatial:shape` from the layout. The figure shows only
-the key attributes. The root also carries `proj:wkt2`, `spatial:transform`,
-`spatial:shape`, and `spatial:registration`.
+the key attributes. The root also carries `proj:wkt2` and
+`spatial:registration`. It has no `spatial:transform` or `spatial:shape`,
+because those differ from level to level.
 
 <div class="tz-figure">
 --8<-- "docs/assets/figures/store-layout.svg"
@@ -47,7 +48,8 @@ in `spatial:transform`, as the spatial convention recommends.
 Spec: [zarr-conventions/proj v0.1](https://github.com/zarr-conventions/proj/blob/v0.1/README.md)
 { .tz-spec }
 
-The proj convention sets the CRS with `proj:code` and `proj:wkt2`. It applies
+The proj convention sets the CRS with `proj:code` and `proj:wkt2`. A CRS with no
+registered code, like HRRR's Lambert grid, gets `proj:wkt2` alone. It applies
 only to a group's direct child arrays. Level arrays are grandchildren of the
 root, so `topozarr` also tags each level group.
 

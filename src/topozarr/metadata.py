@@ -99,6 +99,14 @@ def get_crs(ds: xr.Dataset) -> str:
     return str(crs)
 
 
+def crs_attrs(crs: str) -> dict[str, str]:
+    """``proj:`` attrs for a CRS; no ``proj:code`` if it has no registered code."""
+    parsed = CRS.from_user_input(crs)
+    authority = parsed.to_authority(min_confidence=100)
+    code = {"proj:code": ":".join(authority)} if authority else {}
+    return {**code, "proj:wkt2": parsed.to_wkt()}
+
+
 def validate_spatial_dims(
     ds: xr.Dataset,
     x_dim: str,
@@ -463,9 +471,15 @@ GEOZARR_ATTR_PREFIXES = (
 )
 
 
-def strip_geozarr_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+def strip_geozarr_attrs(
+    attrs: dict[str, Any], *, keep_hints: bool = False
+) -> dict[str, Any]:
     """Drop GeoZarr attrs (e.g. from a prior ETL) so they can be rebuilt fresh."""
-    return {k: v for k, v in attrs.items() if not k.startswith(GEOZARR_ATTR_PREFIXES)}
+    return {
+        k: v
+        for k, v in attrs.items()
+        if not k.startswith(GEOZARR_ATTR_PREFIXES) or (keep_hints and k == "zarr-layer")
+    }
 
 
 def level_group_attrs(root_attrs: dict[str, Any], level: int) -> dict[str, Any]:
@@ -474,7 +488,7 @@ def level_group_attrs(root_attrs: dict[str, Any], level: int) -> dict[str, Any]:
     shared = ("proj:code", "proj:wkt2", "spatial:dimensions", "spatial:registration")
     return {
         "zarr_conventions": [PROJ_CONVENTION.attrs, SPATIAL_CONVENTION.attrs],
-        **{k: root_attrs[k] for k in shared},
+        **{k: root_attrs[k] for k in shared if k in root_attrs},
         **{k: entry[k] for k in ("spatial:transform", "spatial:shape")},
     }
 
@@ -488,16 +502,13 @@ def _geozarr_attrs(
     conventions: list[Convention],
     layer_hints: dict[str, ZarrLayerVarConfig] | None,
 ) -> dict[str, Any]:
-    """proj + spatial attr block, shared by the flat and multiscale roots."""
+    """proj + spatial attrs that the flat and multiscale roots have in common."""
     return {
         "zarr_conventions": [c.attrs for c in conventions],
-        "proj:code": crs,
-        "proj:wkt2": CRS.from_user_input(crs).to_wkt(),
+        **crs_attrs(crs),
         "spatial:dimensions": [y_dim, x_dim],
         "spatial:registration": "pixel",
-        "spatial:transform": transform,
         "spatial:bbox": _get_spatial_bbox(ds, x_dim, y_dim, transform),
-        "spatial:shape": [int(ds.sizes[y_dim]), int(ds.sizes[x_dim])],
         **(
             {"zarr-layer": {k: asdict(v) for k, v in layer_hints.items()}}
             if layer_hints is not None
@@ -518,15 +529,13 @@ def create_geozarr_metadata(
     No ``multiscales`` convention or layout; suitable for a flat zarr group.
     """
     validate_spatial_dims(ds, x_dim, y_dim, action="georeference")
-    return _geozarr_attrs(
-        ds,
-        x_dim,
-        y_dim,
-        crs,
-        _get_affine_transform(ds, x_dim, y_dim),
-        [PROJ_CONVENTION, SPATIAL_CONVENTION],
-        layer_hints,
-    )
+    transform = _get_affine_transform(ds, x_dim, y_dim)
+    conventions = [PROJ_CONVENTION, SPATIAL_CONVENTION]
+    return {
+        **_geozarr_attrs(ds, x_dim, y_dim, crs, transform, conventions, layer_hints),
+        "spatial:transform": transform,
+        "spatial:shape": [int(ds.sizes[y_dim]), int(ds.sizes[x_dim])],
+    }
 
 
 def create_multiscale_metadata(
@@ -578,7 +587,7 @@ def create_multiscale_metadata(
     ]
 
     # ref: https://github.com/zarr-conventions/multiscales/blob/main/examples/geospatial-pyramid.json
-
+    # no root spatial:transform/shape: spatial v1.0 allows them only per level
     attrs = _geozarr_attrs(
         ds,
         x_dim,

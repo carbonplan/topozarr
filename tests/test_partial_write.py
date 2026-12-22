@@ -408,10 +408,10 @@ def test_append_checks_crs_and_grid():
     _rejects_append(store, new.assign_coords(x=new["x"] + 0.5), "grid differs: trans")
     _rejects_append(store, new.assign_coords(y=new["y"].values[::-1]), "grid differs")
 
-    # a store from before root transforms: the coordinates are still checked
+    # a store without a layout: the coordinates are still checked
     root = zarr.open_group(store)
     attrs = root.attrs.asdict()
-    root.attrs.put({k: v for k, v in attrs.items() if k != "spatial:transform"})
+    root.attrs.put({k: v for k, v in attrs.items() if k != "multiscales"})
     _rejects_append(store, new.assign_coords(x=new["x"] + 0.5), "last 'x' store")
     root.attrs.put(attrs)
 
@@ -464,6 +464,30 @@ def test_append_to_a_store_another_tool_stripped():
     _rejects_append(store, new.assign_coords(y=new.y * 1.0005), "last 'y' store")
     written(create_pyramid(new, **KW), store, mode="a", append_dim="t")
     assert read(store, 0).shape[0] == NT
+
+
+@pytest.mark.parametrize("epsg", [32610, None], ids=["has-a-code", "no-code"])
+def test_append_cleans_up_a_store_of_an_older_version(epsg):
+    """0.4.4 and earlier wrote WKT as ``proj:code`` and level 0's grid on the root."""
+    hrrr = "+proj=lcc +lat_1=38.5 +lat_0=38.5 +lon_0=-97.5 +R=6371229 +units=m"
+    crs = CRS.from_epsg(epsg) if epsg else CRS.from_proj4(hrrr)
+    ds = _source().drop_vars("spatial_ref").proj.assign_crs(spatial_ref=crs.to_wkt())
+    store = written(create_pyramid(ds.isel(t=slice(0, 17)), **KW))
+    root = zarr.open_group(store)
+    level0 = root.attrs["multiscales"]["layout"][0]
+    grid = {k: level0[k] for k in ("spatial:transform", "spatial:shape")}
+    root.attrs.update({**grid, "proj:code": crs.to_wkt(), "zarr-layer": {"v": {}}})
+    for lvl in "012":
+        root[lvl].attrs["proj:code"] = crs.to_wkt()
+
+    new = ds.isel(t=slice(17, NT))
+    written(create_pyramid(new, **KW), store, mode="a", append_dim="t")
+    root = zarr.open_group(store)
+    assert not grid.keys() & root.attrs.keys()
+    assert root.attrs["zarr-layer"] == {"v": {}}
+    for group in (root, *(root[lvl] for lvl in "012")):
+        assert group.attrs.get("proj:code") == (f"EPSG:{epsg}" if epsg else None)
+        assert group.attrs["proj:wkt2"] == crs.to_wkt()
 
 
 def test_append_accepts_the_same_crs_in_another_axis_order():

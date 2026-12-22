@@ -21,10 +21,15 @@ from topozarr.metadata import (
     MULTISCALES_CONVENTION,
     PROJ_CONVENTION,
     SPATIAL_CONVENTION,
+    crs_attrs,
 )
 
 SCHEMA_DIR = Path(__file__).parent / "schemas"
 LEVEL_CONVENTIONS = (PROJ_CONVENTION, SPATIAL_CONVENTION)
+# HRRR's grid: no registry has a code for it
+HRRR_WKT = CRS.from_proj4(
+    "+proj=lcc +lat_1=38.5 +lat_2=38.5 +lat_0=38.5 +lon_0=-97.5 +R=6371229 +units=m"
+).to_wkt()
 
 
 def _schema(convention) -> dict:
@@ -61,6 +66,12 @@ PYRAMIDS = {
         "dims": ("time", "y", "x"),
         "factors": [1, 2, 8],
     },
+    "crs_as_wkt": {
+        "shape": (32, 32),
+        "levels": 2,
+        "crs": CRS.from_epsg(32610).to_wkt(),
+    },
+    "crs_without_a_code": {"shape": (32, 32), "levels": 2, "crs": HRRR_WKT},
 }
 
 
@@ -88,6 +99,8 @@ def test_written_groups_satisfy_the_schemas(pyramid, tmp_path):
     }
     root = nodes.pop("")
     _assert_declares(root, ALL_CONVENTIONS)
+    # spatial v1.0 forbids them next to a layout
+    assert not {"spatial:transform", "spatial:shape"} & root["attributes"].keys()
     tree = pyramid.as_datatree()
     for path, node in nodes.items():
         # proj and spatial reach only direct child arrays, so levels repeat them
@@ -98,7 +111,7 @@ def test_written_groups_satisfy_the_schemas(pyramid, tmp_path):
         assert attrs["spatial:transform"] == entry["spatial:transform"]
         assert attrs["spatial:shape"] == entry["spatial:shape"]
         for key in ("proj:code", "proj:wkt2", "spatial:dimensions"):
-            assert attrs[key] == root["attributes"][key]
+            assert attrs.get(key) == root["attributes"].get(key)
         for key, value in tree[path].attrs.items():
             assert attrs[key] == value
 
@@ -160,10 +173,39 @@ def test_flat_metadata(north_up, dy, top):
         "spatial:shape": [4, 8],
         "zarr-layer": {"v": {"clim": [0.0, 1.0], "colormap": "blues"}},
     }
-    # a pyramid root says the same, plus multiscales
-    root = create_pyramid(ds, levels=2, layer_hints=hints).attrs
-    assert set(root) == set(attrs) - {"title"} | {"multiscales", "zarr_conventions"}
-    assert all(root[k] == v for k, v in attrs.items() if k != "title")
+    # a pyramid says the same, with the grid on its level 0
+    root = dict(create_pyramid(ds, levels=2, layer_hints=hints).attrs)
+    del root["zarr_conventions"]
+    level0 = root.pop("multiscales")["layout"][0]
+    assert level0.pop("asset") == "0"
+    assert root | level0 | {"title": "keep"} == attrs
+
+
+@pytest.mark.parametrize(
+    ("crs", "code"),
+    [
+        ("EPSG:3857", "EPSG:3857"),
+        ("OGC:CRS84", "OGC:CRS84"),
+        (CRS.from_epsg(32610).to_wkt(), "EPSG:32610"),
+        (HRRR_WKT, None),
+        # a loose match says EPSG:2338
+        (CRS.from_epsg(2370).to_wkt("WKT1_GDAL"), None),
+    ],
+    ids=["code", "other-authority", "wkt-of-a-code", "no-code", "near-match"],
+)
+def test_proj_code_is_a_code_or_absent(crs, code):
+    attrs = crs_attrs(crs)
+    assert attrs.get("proj:code") == code
+    assert ("proj:code" in attrs) == (code is not None)
+    assert CRS.from_wkt(attrs["proj:wkt2"]) == CRS.from_user_input(crs)
+
+
+def test_flat_metadata_replaces_stale_attrs():
+    ds = raster(noise((4, 8)), crs=HRRR_WKT)
+    stale = {"proj:code": HRRR_WKT, "multiscales": {"layout": []}, "zarr-layer": {}}
+    attrs = attach_geozarr_metadata(ds.assign_attrs(title="keep", **stale)).attrs
+    assert not {"proj:code", "multiscales"} & attrs.keys()
+    assert attrs["title"] == "keep" and attrs["zarr-layer"] == {}
 
 
 def test_flat_metadata_takes_an_explicit_crs():
