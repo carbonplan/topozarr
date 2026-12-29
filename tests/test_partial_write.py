@@ -479,6 +479,13 @@ def test_append_cleans_up_a_store_of_an_older_version(epsg):
     root.attrs.update({**grid, "proj:code": crs.to_wkt(), "zarr-layer": {"v": {}}})
     for lvl in "012":
         root[lvl].attrs["proj:code"] = crs.to_wkt()
+    # and declared v0.1; another tool may have added a convention of its own
+    other = {"uuid": "0000", "name": "other"}
+    groups = ("/", "0", "1", "2")
+    current = {g: root[g].attrs["zarr_conventions"] for g in groups}
+    for g, entries in current.items():
+        old = [{**c, "schema_url": "v0.1", "spec_url": "v0.1"} for c in entries]
+        root[g].attrs["zarr_conventions"] = [other, *old]
 
     new = ds.isel(t=slice(17, NT))
     written(create_pyramid(new, **KW), store, mode="a", append_dim="t")
@@ -488,6 +495,8 @@ def test_append_cleans_up_a_store_of_an_older_version(epsg):
     for group in (root, *(root[lvl] for lvl in "012")):
         assert group.attrs.get("proj:code") == (f"EPSG:{epsg}" if epsg else None)
         assert group.attrs["proj:wkt2"] == crs.to_wkt()
+    for g, entries in current.items():
+        assert root[g].attrs["zarr_conventions"] == [*entries, other]
 
 
 def test_append_accepts_the_same_crs_in_another_axis_order():

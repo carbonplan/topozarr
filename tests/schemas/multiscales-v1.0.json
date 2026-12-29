@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v0.1/schema.json",
+  "$id": "https://zarr-conventions.github.io/multiscales/v1.0/schema.json",
   "title": "Multiscales Convention",
   "description": "Schema for multiscale pyramid information in Zarr",
   "type": "object",
@@ -42,12 +42,12 @@
       "properties": {
         "schema_url": {
           "type": "string",
-          "const": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v0.1/schema.json",
+          "const": "https://zarr-conventions.github.io/multiscales/v1.0/schema.json",
           "description": "URL to the JSON Schema definition for this convention"
         },
         "spec_url": {
           "type": "string",
-          "const": "https://github.com/zarr-conventions/multiscales/blob/v0.1/README.md",
+          "const": "https://zarr-conventions.github.io/multiscales/v1.0/",
           "description": "URL to the full specification document"
         },
         "uuid": {
@@ -66,7 +66,7 @@
           "description": "Brief description of the convention's purpose and usage"
         }
       },
-      "required": ["uuid"],
+      "required": ["uuid", "schema_url"],
       "additionalProperties": false
     },
     "multiscalesProperties": {
@@ -83,7 +83,7 @@
         },
         "resampling_method": {
           "type": "string",
-          "description": "Default resampling method used for downsampling"
+          "description": "Default resampling method used for resampling data"
         }
       },
       "required": ["layout"],
@@ -109,14 +109,14 @@
           "properties": {
             "scale": {
               "type": "array",
-              "description": "Array of scale factors per axis describing the coordinate transformation from the source level (derived_from) to this level",
+              "description": "Array of scale factors per axis describing the coordinate transformation from this level to the source level (derived_from)",
               "items": {
                 "type": "number"
               }
             },
             "translation": {
               "type": "array",
-              "description": "Array of translation offsets per axis in the coordinate space",
+              "description": "Array of translation offsets per axis, added after the scaling, in the array positions of the source level (derived_from)",
               "items": {
                 "type": "number"
               }
@@ -126,7 +126,7 @@
         },
         "resampling_method": {
           "type": "string",
-          "description": "Default resampling method used for resampling data"
+          "description": "Resampling method for this specific level"
         }
       },
       "required": ["asset"],

@@ -23,8 +23,7 @@ from .chunking import (
     validate_chunks_per_shard,
 )
 
-ZARR_CONVENTIONS_ORG = "https://github.com/zarr-conventions"
-ZARR_CONVENTIONS_RAW = "https://raw.githubusercontent.com/zarr-conventions"
+ZARR_CONVENTIONS_URL = "https://zarr-conventions.github.io"
 
 
 @dataclass(frozen=True)
@@ -44,11 +43,11 @@ class Convention:
 
     @property
     def schema_url(self) -> str:
-        return f"{ZARR_CONVENTIONS_RAW}/{self.repo}/refs/tags/{self.tag}/schema.json"
+        return f"{self.spec_url}schema.json"
 
     @property
     def spec_url(self) -> str:
-        return f"{ZARR_CONVENTIONS_ORG}/{self.repo}/blob/{self.tag}/README.md"
+        return f"{ZARR_CONVENTIONS_URL}/{self.repo}/{self.tag}/"
 
     @property
     def attrs(self) -> dict[str, str]:
@@ -64,7 +63,7 @@ class Convention:
 
 MULTISCALES_CONVENTION = Convention(
     repo="multiscales",
-    tag="v0.1",
+    tag="v1.0",
     uuid="d35379db-88df-4056-af3a-620245f8e347",
     name="multiscales",
     description="Multiscale layout of zarr datasets",
@@ -72,7 +71,7 @@ MULTISCALES_CONVENTION = Convention(
 
 PROJ_CONVENTION = Convention(
     repo="proj",
-    tag="v0.1",
+    tag="v1.0",
     uuid="f17cb550-5864-4468-aeb7-f3180cfb622f",
     name="proj",
     description="Coordinate reference system information for geospatial data",
@@ -80,7 +79,7 @@ PROJ_CONVENTION = Convention(
 
 SPATIAL_CONVENTION = Convention(
     repo="spatial",
-    tag="v0.1",
+    tag="v1.0",
     uuid="689b58e2-cf7b-45e0-9fff-9cfc0883d6b4",
     name="spatial",
     description="Spatial coordinate information",
@@ -450,15 +449,25 @@ def _get_affine_transform(ds: xr.Dataset, x_dim: str, y_dim: str) -> list[float]
 
 
 def _get_spatial_bbox(
-    ds: xr.Dataset, x_dim: str, y_dim: str, transform: list[float]
+    ds: xr.Dataset, x_dim: str, y_dim: str, crs: str, transform: list[float]
 ) -> list[float]:
-    """Compute [xmin, ymin, xmax, ymax] bounding box from the dataset extent."""
+    """Compute [xmin, ymin, xmax, ymax] bounding box from the dataset extent.
+
+    As in GeoJSON, xmin > xmax when a lon/lat extent crosses the antimeridian.
+    """
     x_res, _, c, _, y_res, f = transform
     nx, ny = ds.sizes[x_dim], ds.sizes[y_dim]
     xmin = min(c, c + x_res * nx)
     xmax = max(c, c + x_res * nx)
     ymin = min(f, f + y_res * ny)
     ymax = max(f, f + y_res * ny)
+    tol = 0.1 * abs(x_res)  # float32 coordinates put an edge slightly off 180
+    # a global grid has no western-most longitude: leave 0-360 as it is
+    if xmax - xmin < 360 - tol and CRS.from_user_input(crs).is_geographic:
+        if xmin < 180 - tol and xmax > 180 + tol:
+            xmax -= 360
+        elif xmin < -180 - tol and xmax > -180 + tol:
+            xmin += 360
     return [xmin, ymin, xmax, ymax]
 
 
@@ -474,12 +483,45 @@ GEOZARR_ATTR_PREFIXES = (
 def strip_geozarr_attrs(
     attrs: dict[str, Any], *, keep_hints: bool = False
 ) -> dict[str, Any]:
-    """Drop GeoZarr attrs (e.g. from a prior ETL) so they can be rebuilt fresh."""
-    return {
+    """Drop GeoZarr attrs (e.g. from a prior ETL) so they can be rebuilt fresh.
+
+    Other conventions stay declared.
+    """
+    kept = {
         k: v
         for k, v in attrs.items()
         if not k.startswith(GEOZARR_ATTR_PREFIXES) or (keep_hints and k == "zarr-layer")
     }
+    ours = {c.uuid for c in ALL_CONVENTIONS}
+    declared = attrs.get("zarr_conventions", [])
+    if others := [c for c in declared if c.get("uuid") not in ours]:
+        kept["zarr_conventions"] = others
+    return kept
+
+
+def replace_geozarr_attrs(
+    old: dict[str, Any], new: dict[str, Any], *, keep_hints: bool = False
+) -> dict[str, Any]:
+    """``old`` with its GeoZarr attrs replaced by ``new``.
+
+    Other conventions in ``old`` stay declared, after the ones in ``new``.
+    """
+    kept = strip_geozarr_attrs(old, keep_hints=keep_hints)
+    declared = [*new["zarr_conventions"], *kept.get("zarr_conventions", [])]
+    return {**kept, **new, "zarr_conventions": declared}
+
+
+def strip_dataset_attrs(ds: xr.Dataset) -> xr.Dataset:
+    """Copy of ``ds`` without GeoZarr attrs on it or its variables.
+
+    An array's own attrs override its group's, so a source array's transform
+    would misplace every coarser level.
+    """
+    out = ds.copy()
+    out.attrs = strip_geozarr_attrs(ds.attrs)
+    for var in out.variables.values():
+        var.attrs = strip_geozarr_attrs(var.attrs, keep_hints=True)
+    return out
 
 
 def level_group_attrs(root_attrs: dict[str, Any], level: int) -> dict[str, Any]:
@@ -508,7 +550,7 @@ def _geozarr_attrs(
         **crs_attrs(crs),
         "spatial:dimensions": [y_dim, x_dim],
         "spatial:registration": "pixel",
-        "spatial:bbox": _get_spatial_bbox(ds, x_dim, y_dim, transform),
+        "spatial:bbox": _get_spatial_bbox(ds, x_dim, y_dim, crs, transform),
         **(
             {"zarr-layer": {k: asdict(v) for k, v in layer_hints.items()}}
             if layer_hints is not None
@@ -551,14 +593,20 @@ def create_multiscale_metadata(
     spatial_dims = {x_dim, y_dim}
     levels = len(level_datasets)
     root_transform = _get_affine_transform(ds, x_dim, y_dim)
+    # an array's own axis order: ds.dims follows the order variables were added.
+    # A layout holds one scale per level, so take the variable with the most dims
+    dims = max(
+        (da.dims for da in ds.data_vars.values() if spatial_dims <= set(da.dims)),
+        key=len,
+    )
 
     def get_multiscales_transform(level: int) -> dict[str, Any]:
         # scale is relative to derived_from: the per-step ratio, not cumulative.
         # translation is 0: levels share the spatial:transform corner origin
         # (spatial README, "Usage with multiscales").
         step = factors[level] // factors[level - 1]
-        s = [float(step) if d in spatial_dims else 1.0 for d in ds.dims]
-        return {"scale": s, "translation": [0.0] * len(ds.dims)}
+        s = [float(step) if d in spatial_dims else 1.0 for d in dims]
+        return {"scale": s, "translation": [0.0] * len(dims)}
 
     def get_level_spatial_attrs(level: int) -> dict[str, Any]:
         level_ds = level_datasets[level]

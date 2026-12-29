@@ -1,8 +1,8 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/zarr-conventions/proj/refs/tags/v0.1/schema.json",
-  "title": "Geospatial Projection Convention (proj)",
-  "description": "Schema for geospatial coordinate reference system information in Zarr. Properties use the 'proj:' namespace prefix.",
+  "$id": "https://zarr-conventions.github.io/proj/v1.0/schema.json",
+  "title": "Geospatial CRS Convention for Zarr (proj)",
+  "description": "Schema for geospatial coordinate reference system (CRS) information in Zarr. Properties use the 'proj:' namespace prefix.",
   "type": "object",
   "properties": {
     "zarr_format": {
@@ -27,7 +27,7 @@
         }
       },
       "required": ["zarr_conventions"],
-      "$ref": "#/$defs/projAttributes"
+      "allOf": [{ "$ref": "#/$defs/projAttributes" }]
     }
   },
   "required": ["zarr_format", "node_type", "attributes"],
@@ -35,16 +35,16 @@
   "$defs": {
     "conventionMetadata": {
       "type": "object",
-      "description": "Geospatial projection convention metadata object for use in zarr_conventions array",
+      "description": "Convention metadata object of the proj convention, for use in zarr_conventions array",
       "properties": {
         "schema_url": {
           "type": "string",
-          "const": "https://raw.githubusercontent.com/zarr-conventions/proj/refs/tags/v0.1/schema.json",
+          "const": "https://zarr-conventions.github.io/proj/v1.0/schema.json",
           "description": "URL to the JSON Schema definition for this convention"
         },
         "spec_url": {
           "type": "string",
-          "const": "https://github.com/zarr-conventions/proj/blob/v0.1/README.md",
+          "const": "https://zarr-conventions.github.io/proj/v1.0/",
           "description": "URL to the full specification document"
         },
         "uuid": {
@@ -63,36 +63,26 @@
           "description": "Brief description of the convention's purpose and usage"
         }
       },
-      "anyOf": [
-        {
-          "required": ["schema_url"]
-        },
-        {
-          "required": ["spec_url"]
-        },
-        {
-          "required": ["uuid"]
-        }
-      ],
+      "required": ["uuid", "schema_url"],
       "additionalProperties": false
     },
     "projAttributes": {
       "type": "object",
-      "description": "Geospatial projection properties using proj: key prefix. For spatial coordinate information (bbox, transform, shape, dimensions), compose with the spatial: convention.",
+      "description": "CRS properties using the 'proj:' namespace prefix. For spatial coordinate information (bbox, transform, shape, dimensions), compose with the spatial convention.",
       "properties": {
         "zarr_conventions": true,
         "proj:code": {
           "type": "string",
-          "description": "CRS authority:code identifier (e.g., EPSG:4326, EPSG:32633)",
+          "description": "CRS identifier in the form authority:code (e.g., EPSG:4326, EPSG:32633)",
           "pattern": "^[^:]+:[^:]+$"
         },
         "proj:wkt2": {
           "type": "string",
-          "description": "WKT2 (ISO 19162:2019) CRS representation"
+          "description": "WKT2 CRS representation (ISO 19162:2019 or ISO 19162:2015)"
         },
         "proj:projjson": {
           "$ref": "https://proj.org/schemas/v0.7/projjson.schema.json",
-          "description": "PROJJSON CRS representation following PROJ specification"
+          "description": "PROJJSON CRS representation, following the PROJJSON specification"
         }
       },
       "anyOf": [

@@ -35,7 +35,7 @@ from .engine import (
     write_block,
     write_tiles,
 )
-from .metadata import crs_attrs, level_group_attrs, strip_geozarr_attrs
+from .metadata import crs_attrs, level_group_attrs, replace_geozarr_attrs
 
 CoarseningMethod = Literal["mean", "max", "min", "sum", "nearest", "mode"]
 
@@ -725,14 +725,15 @@ class Pyramid:
                     "or pass mode='w' to rebuild the store"
                 )
         # attrs.update rewrites zarr.json once per key: one put instead
-        kept = strip_geozarr_attrs(root.attrs.asdict(), keep_hints=True)
-        root.attrs.put({**kept, **self.attrs})
+        old = root.attrs.asdict()
+        root.attrs.put(replace_geozarr_attrs(old, self.attrs, keep_hints=True))
         # levels kept from the store (e.g. a virtual level 0) get the CRS too
         for lvl in set(self.level_templates) - write_levels_set:
             if str(lvl) in root:
                 # drop root-only keys a prior GeoZarr ETL may have left on the level
-                kept = strip_geozarr_attrs(dict(root[str(lvl)].attrs))
-                root[str(lvl)].attrs.put({**kept, **level_group_attrs(self.attrs, lvl)})
+                old = dict(root[str(lvl)].attrs)
+                new = level_group_attrs(self.attrs, lvl)
+                root[str(lvl)].attrs.put(replace_geozarr_attrs(old, new))
 
         all_stats: dict[str, Any] = {}
         t_level = perf_counter()
@@ -904,8 +905,8 @@ class Pyramid:
                 finally:
                     root[str(lvl)].attrs.put(stored_attrs)
         level_group = cast(zarr.Group, root[str(lvl)])
-        kept = strip_geozarr_attrs(level_group.attrs.asdict())
-        level_group.attrs.put({**kept, **level_group_attrs(self.attrs, lvl)})
+        old, new = level_group.attrs.asdict(), level_group_attrs(self.attrs, lvl)
+        level_group.attrs.put(replace_geozarr_attrs(old, new))
         return {name: self._dst(level_group, lvl, name) for name in coarsened_vars}
 
     def _write_var(
@@ -1357,10 +1358,11 @@ class Pyramid:
         ds_chain = self._coarsen_chain()
 
         root_ds = xr.Dataset(attrs=self.attrs)
-        children = {
-            str(lvl): xr.DataTree(
-                ds_chain[lvl].assign_attrs(level_group_attrs(self.attrs, lvl))
+        children = {}
+        for lvl in range(self.levels):
+            ds = ds_chain[lvl].copy()
+            ds.attrs = replace_geozarr_attrs(
+                ds.attrs, level_group_attrs(self.attrs, lvl)
             )
-            for lvl in range(self.levels)
-        }
+            children[str(lvl)] = xr.DataTree(ds)
         return xr.DataTree(root_ds, children=children)

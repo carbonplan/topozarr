@@ -6,7 +6,8 @@ from .metadata import (
     ZarrLayerVarConfig,
     create_geozarr_metadata,
     get_crs,
-    strip_geozarr_attrs,
+    replace_geozarr_attrs,
+    strip_dataset_attrs,
 )
 
 
@@ -26,6 +27,6 @@ def attach_geozarr_metadata(
     if crs is None:
         crs = get_crs(ds)
     attrs = create_geozarr_metadata(ds, x_dim, y_dim, crs, layer_hints)
-    out = ds.copy()
-    out.attrs = {**strip_geozarr_attrs(ds.attrs, keep_hints=True), **attrs}
+    out = strip_dataset_attrs(ds)
+    out.attrs = replace_geozarr_attrs(ds.attrs, attrs, keep_hints=True)
     return out

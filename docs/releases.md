@@ -8,11 +8,28 @@
   registered code, which the proj convention does not allow. It is now the code
   when there is one (`EPSG:32610` for UTM zone 10N given as WKT), and is left out
   otherwise. `proj:wkt2` is always written. Appending to an older store corrects it.
+- A source variable's own `spatial:` and `proj:` attributes (from an earlier
+  GeoZarr store, for example) were copied to every level. They override the level
+  group's, so coarser levels declared the wrong pixel size. `create_pyramid` and
+  `attach_geozarr_metadata` now drop them. Appending does not clean the arrays of
+  an older store; rewrite it with `mode="w"`.
+- `scale` in the `multiscales` layout could be in the wrong axis order
+  (`[2, 2, 1]` for a `(time, y, x)` array) when the dataset's coordinates were
+  created before its data. It now follows the array.
+- Groups kept the attributes of other Zarr conventions but lost their entries in
+  `zarr_conventions`. The entries now stay.
 
 ### Changed
 
+- Stores now declare v1.0 of the multiscales, spatial and proj conventions, with
+  the new `zarr-conventions.github.io` URLs. Appending to an older store updates
+  its groups.
+- `spatial:bbox` has `xmin` greater than `xmax` when a longitude/latitude grid
+  crosses the antimeridian, as v1.0 of the spatial convention requires. Code that
+  reads it as a plain minimum and maximum must handle this. Global 0-360 grids
+  are unchanged.
 - The root of a pyramid no longer has `spatial:transform` and `spatial:shape`,
-  which v1.0 of the spatial convention will forbid there. Each level still has
+  which v1.0 of the spatial convention forbids there. Each level still has
   them, in its group and in the `multiscales` layout. Code that reads
   `pyramid.attrs["spatial:transform"]` should read
   `pyramid.attrs["multiscales"]["layout"][0]["spatial:transform"]`. Flat datasets

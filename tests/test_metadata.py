@@ -208,6 +208,95 @@ def test_flat_metadata_replaces_stale_attrs():
     assert attrs["title"] == "keep" and attrs["zarr-layer"] == {}
 
 
+def test_stale_array_attrs_are_dropped():
+    """An array's own attrs override its group's, so they would misplace levels."""
+    other = {"uuid": "0000", "name": "other"}
+    keep = {"units": "K", "zarr-layer": {"clim": [0, 1]}}
+    stale = {
+        "spatial:transform": [1, 0, 0, 0, 1, 0],
+        "spatial:shape": [16, 16],
+        "proj:code": "EPSG:3857",
+        "zarr_conventions": [SPATIAL_CONVENTION.attrs, other],
+    }
+    ds = raster(noise((16, 16)))
+    ds.v.attrs = {**keep, **stale}
+    ds.x.attrs = dict(stale)
+    before = ds.copy(deep=True)
+    pyramid = create_pyramid(ds, levels=3)
+    group = zarr.open_group(written(pyramid), mode="r")
+    tree = pyramid.as_datatree()
+    found = {"flat": attach_geozarr_metadata(ds)}
+    found |= {f"store {i}": group[str(i)] for i in range(3)}
+    found |= {f"tree {i}": tree[str(i)] for i in range(3)}
+    for where, node in found.items():
+        v, x = dict(node["v"].attrs), dict(node["x"].attrs)
+        assert not {k for k in {**v, **x} if k.startswith(("spatial:", "proj:"))}, where
+        assert v["zarr_conventions"] == x["zarr_conventions"] == [other], where
+        assert {k: v[k] for k in keep} == keep, where
+    xr.testing.assert_identical(ds, before)
+
+
+def test_groups_keep_other_conventions_declared():
+    other = {"uuid": "0000", "name": "other"}
+    ds = raster(noise((16, 16)))
+    ds.attrs = {"other:x": 1, "zarr_conventions": [SPATIAL_CONVENTION.attrs, other]}
+    pyramid = create_pyramid(ds, levels=2)
+    group = zarr.open_group(written(pyramid), mode="r")
+    tree = pyramid.as_datatree()
+    for node in (
+        attach_geozarr_metadata(ds),
+        *(g[i] for g in (group, tree) for i in "01"),
+    ):
+        assert node.attrs["other:x"] == 1
+        assert node.attrs["zarr_conventions"] == [
+            *(c.attrs for c in LEVEL_CONVENTIONS),
+            other,
+        ]
+
+
+def test_scale_follows_the_array_not_the_dataset():
+    data = noise((2, 16, 16))
+    coords = {d: np.arange(float(n)) for d, n in (("y", 16), ("x", 16), ("time", 2))}
+    ds = xr.Dataset(coords=coords)
+    ds["mask"] = (("y", "x"), data[0])
+    ds["v"] = (("time", "y", "x"), data)
+    ds = ds.proj.assign_crs(spatial_ref="EPSG:4326")
+    assert tuple(ds.dims) != ds.v.dims
+    layout = create_pyramid(ds, levels=2).attrs["multiscales"]["layout"]
+    assert layout[1]["transform"] == {
+        "scale": [1.0, 2.0, 2.0],
+        "translation": [0.0, 0.0, 0.0],
+    }
+
+
+@pytest.mark.parametrize(
+    ("start", "step", "n", "crs", "want"),
+    [
+        (170.5, 1, 32, "EPSG:4326", (170, -158)),
+        (201.5, -1, 32, "EPSG:4326", (170, -158)),
+        (-189.5, 1, 32, "EPSG:4326", (170, -158)),
+        (5.5, 1, 350, "EPSG:4326", (5, -5)),
+        (0, 1, 360, "EPSG:4326", (-0.5, 359.5)),
+        (190.5, 1, 32, "EPSG:4326", (190, 222)),
+        (148.5, 1, 32, "EPSG:4326", (148, 180)),
+        (-179.5, 1, 32, "EPSG:4326", (-180, -148)),
+        (170.5, 1, 32, "EPSG:3857", (170, 202)),
+    ],
+    ids=[
+        "east", "descending", "west", "wide", "global", "past", "ends-at", "starts-at",
+        "projected",
+    ],
+)  # fmt: skip
+def test_bbox_across_the_antimeridian(start, step, n, crs, want):
+    ds = raster(noise((8, n)), crs=crs).assign_coords(x=start + step * np.arange(n))
+    for attrs in (
+        create_pyramid(ds, levels=1).attrs,
+        attach_geozarr_metadata(ds).attrs,
+    ):
+        west, _, east, _ = attrs["spatial:bbox"]
+        assert (west, east) == want
+
+
 def test_flat_metadata_takes_an_explicit_crs():
     ds = raster(noise((4, 4)), crs=None).rename(x="lon", y="lat")
     out = attach_geozarr_metadata(ds, x_dim="lon", y_dim="lat", crs="EPSG:3857")

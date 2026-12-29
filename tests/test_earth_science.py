@@ -103,6 +103,13 @@ def test_product_grids_are_placed_within_a_hundredth_of_a_pixel(grid, factors):
     edges = [x0 - dx / 2, y0 - dy / 2]
     far = [edges[0] + dx * x.size, edges[1] + dy * y.size]
     want = [*map(min, edges, far), *map(max, edges, far)]
+    west, _, east, _ = want
+    if crs == "EPSG:4326" and east - west < 360 - tol[0]:
+        # crossing the antimeridian puts west above east, as in GeoJSON
+        if west < 180 - tol[0] and east > 180 + tol[0]:
+            want[2] -= 360
+        elif west < -180 - tol[0]:
+            want[0] += 360
     assert np.abs(np.subtract(attrs["spatial:bbox"], want)).max() <= max(tol)
 
 
