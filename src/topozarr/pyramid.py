@@ -35,7 +35,7 @@ from .engine import (
     write_block,
     write_tiles,
 )
-from .metadata import level_group_attrs, strip_geozarr_attrs
+from .metadata import crs_attrs, level_group_attrs, replace_geozarr_attrs
 
 CoarseningMethod = Literal["mean", "max", "min", "sum", "nearest", "mode"]
 
@@ -147,20 +147,25 @@ class Packing:
         return out
 
 
+def _stored_crs(root_attrs: dict[str, Any]) -> str | None:
+    return root_attrs.get("proj:code") or root_attrs.get("proj:wkt2")
+
+
 def _check_georeference(
     root_attrs: dict[str, Any], stored: xr.Dataset, plan: Pyramid
 ) -> None:
     """Raise if the CRS or the x/y grid of a store (its root attrs and level 0)
     differs from the plan's."""
-    new_crs = plan.attrs["proj:code"]
-    old_crs = root_attrs.get("proj:code", new_crs)
+    new_crs = plan.attrs.get("proj:code") or plan.attrs["proj:wkt2"]
+    old_crs = _stored_crs(root_attrs) or new_crs
     # not a string compare: one CRS can be spelled as a code or as WKT
     if not CRS.from_user_input(old_crs).equals(
         CRS.from_user_input(new_crs), ignore_axis_order=True
     ):
         raise ValueError(f"CRS differs: store {old_crs!r}, source {new_crs!r}")
-    new = plan.attrs["spatial:transform"]
-    old = root_attrs.get("spatial:transform", new)
+    new = plan.attrs["multiscales"]["layout"][0]["spatial:transform"]
+    layout = root_attrs.get("multiscales", {}).get("layout") or [{}]
+    old = layout[0].get("spatial:transform", new)
     atol = 0.01 * min(abs(new[0]), abs(new[4]))
     if not np.allclose(old, new, rtol=0, atol=atol):
         raise ValueError(f"x/y grid differs: transform store {old}, source {new}")
@@ -736,13 +741,15 @@ class Pyramid:
                     "or pass mode='w' to rebuild the store"
                 )
         # attrs.update rewrites zarr.json once per key: one put instead
-        root.attrs.put({**root.attrs.asdict(), **self.attrs})
+        old = root.attrs.asdict()
+        root.attrs.put(replace_geozarr_attrs(old, self.attrs, keep_hints=True))
         # levels kept from the store (e.g. a virtual level 0) get the CRS too
         for lvl in set(self.level_templates) - write_levels_set:
             if str(lvl) in root:
                 # drop root-only keys a prior GeoZarr ETL may have left on the level
-                kept = strip_geozarr_attrs(dict(root[str(lvl)].attrs))
-                root[str(lvl)].attrs.put({**kept, **level_group_attrs(self.attrs, lvl)})
+                old = dict(root[str(lvl)].attrs)
+                new = level_group_attrs(self.attrs, lvl)
+                root[str(lvl)].attrs.put(replace_geozarr_attrs(old, new))
 
         all_stats: dict[str, Any] = {}
         t_level = perf_counter()
@@ -918,9 +925,8 @@ class Pyramid:
                 finally:
                     root[str(lvl)].attrs.put(stored_attrs)
         level_group = cast(zarr.Group, root[str(lvl)])
-        level_group.attrs.put(
-            {**level_group.attrs.asdict(), **level_group_attrs(self.attrs, lvl)}
-        )
+        old, new = level_group.attrs.asdict(), level_group_attrs(self.attrs, lvl)
+        level_group.attrs.put(replace_geozarr_attrs(old, new))
         return {name: self._dst(level_group, lvl, name) for name in coarsened_vars}
 
     def _write_var(
@@ -1198,11 +1204,18 @@ class Pyramid:
                     templates[lvl][v] = var  # every level holds the same values
 
         # the same CRS, but maybe spelled differently: keep the store's spelling
-        crs = {k: root_attrs[k] for k in ("proj:code", "proj:wkt2") if k in root_attrs}
+        attrs = self.attrs
+        if stored_crs := _stored_crs(root_attrs):
+            # same key order as a first write: an undone append restores the bytes
+            attrs = {
+                "zarr_conventions": attrs["zarr_conventions"],
+                **crs_attrs(stored_crs),
+                **{k: v for k, v in attrs.items() if not k.startswith("proj:")},
+            }
         plan = replace(
             self,
             encoding=encoding,
-            attrs={**self.attrs, **crs},
+            attrs=attrs,
             level_templates=templates,
         )
         plan._partial = _Partial(dim, length if sel is None else sel.start, sel is None)
@@ -1412,10 +1425,11 @@ class Pyramid:
         ds_chain = self._coarsen_chain()
 
         root_ds = xr.Dataset(attrs=self.attrs)
-        children = {
-            str(lvl): xr.DataTree(
-                ds_chain[lvl].assign_attrs(level_group_attrs(self.attrs, lvl))
+        children = {}
+        for lvl in range(self.levels):
+            ds = ds_chain[lvl].copy()
+            ds.attrs = replace_geozarr_attrs(
+                ds.attrs, level_group_attrs(self.attrs, lvl)
             )
-            for lvl in range(self.levels)
-        }
+            children[str(lvl)] = xr.DataTree(ds)
         return xr.DataTree(root_ds, children=children)

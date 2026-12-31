@@ -19,7 +19,7 @@ from .metadata import (
     get_crs,
     is_dask,
     recommend_encoding,
-    strip_geozarr_attrs,
+    strip_dataset_attrs,
     validate_spatial_dims,
 )
 from .pyramid import CoarseningMethod, Packing, Pyramid, validate_method
@@ -423,8 +423,8 @@ def create_pyramid(
             if str(n) not in packing
         }
     )
-    # root-only geozarr attrs (e.g. from a prior ETL) would go stale on every level
-    source.attrs = strip_geozarr_attrs(source.attrs)
+    # geozarr attrs of a prior ETL would go stale on every level
+    source = strip_dataset_attrs(source)
     ds = source.assign({n: p.placeholder(source[n]) for n, p in packing.items()})
     crs_str = get_crs(ds)
     level_templates = build_level_templates(ds, factors, x_dim, y_dim)

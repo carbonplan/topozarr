@@ -152,7 +152,8 @@ def test_float32_rounding_allowance_is_inclusive():
     """2**22 resolves half a unit in float32: one unit off the line is allowed."""
     x = 2.0**22 + np.array([-20, -9, 0])
     ds = raster(noise((4, 3))).assign_coords(x=x)
-    assert create_pyramid(ds, levels=1).attrs["spatial:transform"][0] == 10
+    (level0,) = create_pyramid(ds, levels=1).attrs["multiscales"]["layout"]
+    assert level0["spatial:transform"][0] == 10
     with pytest.raises(ValueError, match="'x' is not uniformly spaced"):
         create_pyramid(ds.assign_coords(x=x - [0, -1, 0]), levels=1)
 

@@ -115,7 +115,8 @@ def test_geotiff_through_rioxarray(tmp_path):
     pyramid = create_pyramid(ds, levels=3)
     assert pyramid.attrs["proj:code"] == "EPSG:32610"
     transform = list(opened.rio.transform())[:6]
-    np.testing.assert_allclose(pyramid.attrs["spatial:transform"], transform)
+    level0 = pyramid.attrs["multiscales"]["layout"][0]
+    np.testing.assert_allclose(level0["spatial:transform"], transform)
     store = written(pyramid)
     _levels_equal(store, ds, "mean", fill=0)
     assert zarr.open_array(store, path="2/v").fill_value == 0

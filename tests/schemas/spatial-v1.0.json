@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v0.1/schema.json",
+  "$id": "https://zarr-conventions.github.io/spatial/v1.0/schema.json",
   "title": "Spatial Coordinate Convention (spatial:)",
   "description": "Schema for spatial coordinate information in Zarr. Properties use the 'spatial:' namespace prefix. This convention defines the relationship between array indices and spatial coordinates.",
   "type": "object",
@@ -27,7 +27,7 @@
         }
       },
       "required": ["zarr_conventions"],
-      "$ref": "#/$defs/spatialAttributes"
+      "allOf": [{ "$ref": "#/$defs/spatialAttributes" }]
     }
   },
   "required": ["zarr_format", "node_type", "attributes"],
@@ -55,12 +55,12 @@
       "properties": {
         "schema_url": {
           "type": "string",
-          "const": "https://raw.githubusercontent.com/zarr-conventions/spatial/refs/tags/v0.1/schema.json",
+          "const": "https://zarr-conventions.github.io/spatial/v1.0/schema.json",
           "description": "URL to the JSON Schema definition for this convention"
         },
         "spec_url": {
           "type": "string",
-          "const": "https://github.com/zarr-conventions/spatial/blob/v0.1/README.md",
+          "const": "https://zarr-conventions.github.io/spatial/v1.0/",
           "description": "URL to the full specification document"
         },
         "uuid": {
@@ -79,17 +79,7 @@
           "description": "Brief description of the convention's purpose and usage"
         }
       },
-      "anyOf": [
-        {
-          "required": ["schema_url"]
-        },
-        {
-          "required": ["spec_url"]
-        },
-        {
-          "required": ["uuid"]
-        }
-      ],
+      "required": ["uuid", "schema_url"],
       "additionalProperties": false
     },
     "spatialAttributes": {
@@ -99,7 +89,7 @@
         "zarr_conventions": true,
         "spatial:dimensions": {
           "type": "array",
-          "description": "Names of the two spatial (X/Y) dimensions, in row-major order (e.g., [\"y\", \"x\"]).",
+          "description": "Names of the two spatial dimensions, the Y dimension first and the X dimension second (e.g., [\"y\", \"x\"]). This order does not depend on the axis order of the array.",
           "minItems": 2,
           "maxItems": 2,
           "items": {
@@ -117,7 +107,7 @@
         },
         "spatial:transform_type": {
           "type": "string",
-          "description": "Type of transformation used to map array indices to coordinates. Defaults to 'affine' if not specified. Currently defined types: 'affine'. Additional transform types may be defined in future versions (e.g., 'rpc', 'polynomial', 'lookup'). Custom types are allowed for extensibility."
+          "description": "Type of transformation used to map array indices to coordinates. Defaults to 'affine' if not specified. Defined types: 'affine' and 'lookup' (the position comes from coordinate arrays). The names 'rpc' and 'polynomial' are reserved for these models and are not yet fully specified. Other custom types are allowed for extensibility."
         },
         "spatial:transform": {
           "type": "array",
@@ -140,12 +130,12 @@
         },
         "spatial:registration": {
           "type": "string",
-          "description": "Grid cell registration type. 'node' (grid-registered) means cells are centered on coordinate points with footprints extending 1/2 cell width outside the range. 'pixel' (cell-registered) means cell boundaries align with coordinate points. Defaults to 'pixel' if not specified.",
+          "description": "When `spatial:transform_type` is 'affine' or omitted, 'pixel' specifies that the origin of `spatial:transform` is the outer corner of the first array element, and 'node' specifies that it is the location of the first array element (its center, if the element represents an area). Defaults to 'pixel' if not specified.",
           "enum": ["node", "pixel"]
         },
         "multiscales": {
           "type": "object",
-          "description": "When composing with multiscales convention, spatial: properties can be added to layout items",
+          "description": "When composing with the multiscales convention and `spatial:transform_type` is 'affine' or omitted, `spatial:transform` is required on every layout item to unambiguously define the coordinate transformation for each resolution level. `spatial:transform` and `spatial:shape` must not appear at the root attributes level when a layout is present.",
           "properties": {
             "layout": {
               "type": "array",
@@ -154,7 +144,7 @@
                 "properties": {
                   "spatial:shape": {
                     "type": "array",
-                    "description": "Shape override for this resolution level [height, width]",
+                    "description": "Shape of spatial dimensions for this resolution level [height, width]",
                     "minItems": 2,
                     "maxItems": 2,
                     "items": {
@@ -164,7 +154,7 @@
                   },
                   "spatial:transform": {
                     "type": "array",
-                    "description": "2D affine transform override for this resolution level [a, b, c, d, e, f]",
+                    "description": "Affine transform for this resolution level, mapping array indices to coordinates [a, b, c, d, e, f]. Required on every layout item when `spatial:transform_type` is 'affine' or omitted.",
                     "minItems": 6,
                     "maxItems": 6,
                     "items": {
@@ -179,6 +169,69 @@
           "additionalProperties": true
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "multiscales": {
+                "type": "object",
+                "required": ["layout"]
+              }
+            },
+            "required": ["multiscales"]
+          },
+          "then": {
+            "description": "When multiscales.layout is present, spatial:transform and spatial:shape must not appear at the root attributes level. Each layout item must carry its own values instead.",
+            "not": {
+              "anyOf": [
+                { "required": ["spatial:transform"] },
+                { "required": ["spatial:shape"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "description": "True when spatial:transform_type is 'affine' and when it is omitted (the default is 'affine').",
+            "properties": {
+              "spatial:transform_type": { "const": "affine" }
+            }
+          },
+          "then": {
+            "description": "With the affine transform type, every layout item must carry its own spatial:transform.",
+            "properties": {
+              "multiscales": {
+                "properties": {
+                  "layout": {
+                    "items": { "required": ["spatial:transform"] }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "spatial:transform_type": { "const": "lookup" }
+            },
+            "required": ["spatial:transform_type"]
+          },
+          "then": {
+            "description": "With the lookup transform type, spatial:transform must not be present, at the root attributes level or on a layout item.",
+            "not": { "required": ["spatial:transform"] },
+            "properties": {
+              "multiscales": {
+                "properties": {
+                  "layout": {
+                    "items": { "not": { "required": ["spatial:transform"] } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
       "additionalProperties": true
     }
   }
