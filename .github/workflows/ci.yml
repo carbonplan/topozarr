@@ -49,8 +49,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # numcodecs 0.18 compresses to other bytes, which changes the hashes
           - name: latest zarr, xarray, icechunk
             packages: --upgrade zarr xarray icechunk
+            args: --ignore tests/test_output_hashes.py
           # xarray 2025.9 writes another fill value for x and y, which changes
           # the hashes, and its align_chunks=True rejects small dask blocks
           - name: oldest xarray
