@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `Pyramid.round_to` rounds chosen float variables to a fixed step on chosen
+  levels as they are written, so overviews compress better without a second
+  pass. Every level is computed from unrounded data and the nodata mask is
+  unchanged. See [Rounding overviews](usage.md#rounding-overviews).
+
 ### Fixed
 
 - `proj:code` held a whole WKT string when the CRS was given as WKT or has no
