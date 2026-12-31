@@ -28,7 +28,11 @@ def _pyramid(ds: xr.Dataset, **kw) -> object:
 
 
 def _write(pyramid, budget: int | None, **kw) -> MemoryStore:
-    wkw = {"max_workers": 1} if budget is None else {"max_workers": 1, "max_region_bytes": budget}
+    wkw = (
+        {"max_workers": 1}
+        if budget is None
+        else {"max_workers": 1, "max_region_bytes": budget}
+    )
     return written(pyramid, **wkw, **kw)
 
 
@@ -53,7 +57,9 @@ def test_every_level_matches_rounded_unrounded(dtype, path):
     if budget is not None:
         budget *= np.dtype(dtype).itemsize // 4  # same plan for f4 and f8
     ds = raster(_values((64, 64), dtype))
-    plan = _pyramid(ds).summary(max_workers=1, **({} if budget is None else {"max_region_bytes": budget}))
+    plan = _pyramid(ds).summary(
+        max_workers=1, **({} if budget is None else {"max_region_bytes": budget})
+    )
     assert (plan["tile_k"], plan["ram_level"]) == (tile_k, ram_level)
     _assert_rounded(ds, {lvl: 0.5 for lvl in range(1, LEVELS)}, budget)
 
@@ -97,7 +103,9 @@ def test_nodata_mask_unchanged(fill, path):
     for lvl in range(LEVELS):
         x, y = read(a, lvl), read(b, lvl)
         mask = np.isnan(x) if np.isnan(fill) else x == fill
-        np.testing.assert_array_equal(mask, np.isnan(y) if np.isnan(fill) else y == fill)
+        np.testing.assert_array_equal(
+            mask, np.isnan(y) if np.isnan(fill) else y == fill
+        )
     if fill == 0.0:
         assert (read(b, 0)[40:, 40:] == np.float32(0.2)).all()
 
@@ -190,9 +198,7 @@ def test_empty_round_to_matches_default():
     }
 
 
-@pytest.mark.parametrize(
-    ("budget", "bad"), [(None, [3, 4, 5]), (2200 * 2**20, [])]
-)
+@pytest.mark.parametrize(("budget", "bad"), [(None, [3, 4, 5]), (2200 * 2**20, [])])
 def test_conus_plan(budget, bad):
     """Plan only, no pixels: the CONUS DEM layout from the rounding handoff."""
     shape = (280800, 637200)
