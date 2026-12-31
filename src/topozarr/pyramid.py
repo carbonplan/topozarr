@@ -254,6 +254,10 @@ class Pyramid:
             [write][topozarr.pyramid.Pyramid.write]).
         encoding: Nested dict ``{path: {var: {"chunks": ..., "shards": ...}}}``.
         attrs: Root group metadata (multiscales / proj: / spatial: / zarr-layer).
+        round_to: ``{var: {level: step}}``. Each listed level of a float
+            variable is stored rounded to multiples of ``step`` (in the
+            variable's units); every level is still computed from unrounded
+            data, and the nodata mask is unchanged. Empty by default.
     """
 
     source: xr.Dataset
@@ -266,6 +270,7 @@ class Pyramid:
     factors: list[int] = field(default_factory=list)
     fill_values: dict[str, float | int | None] = field(default_factory=dict)
     packing: dict[str, Packing] = field(default_factory=dict)
+    round_to: dict[str, dict[int, float]] = field(default_factory=dict)
     # set only on the internal plan of an append/region write
     _partial: _Partial | None = field(
         default=None, init=False, repr=False, compare=False
@@ -549,7 +554,9 @@ class Pyramid:
         or all above k when there is no such level, are block-reduced from
         the previous level in the store. Variables are processed in parallel on
         a shared pool. For bounded memory on large stores, open the source
-        lazily (e.g. ``xr.open_zarr(store, chunks=None)``).
+        lazily (e.g. ``xr.open_zarr(store, chunks=None)``). Levels listed in
+        ``round_to`` are rounded as each shard is written; a level reduced from
+        a rounded parent in the store raises before anything is written.
 
         Args:
             store: Anything zarr-python accepts — a local path,
@@ -637,6 +644,7 @@ class Pyramid:
                     f"cannot coarsen (supported, native byte order: "
                     f"{', '.join(DTYPES)}). Cast it first, or use as_datatree."
                 )
+        self._check_round_to(coarsened_vars)
         if append_dim is not None or region is not None:
             plan = self._partial_plan(store, mode, levels, append_dim, region)
             try:
@@ -674,6 +682,14 @@ class Pyramid:
             max_workers=max_workers,
         )
         tile_k, ram_level = plan["tile_k"], plan["ram_level"]
+        bad = self._rounded_parents(write_levels, tile_k, ram_level)
+        if bad:
+            raise ValueError(
+                "round_to would build levels from a rounded parent read back "
+                f"from the store: {bad}. Raise max_region_bytes so those levels "
+                "are reduced in memory (see summary()['ram_level']), or don't "
+                "round their parent levels"
+            )
         ram: dict[str, np.ndarray] = {}
         passes = {
             int(lvl): entry
@@ -762,6 +778,7 @@ class Pyramid:
                     for name in coarsened_vars:
                         fill = _to_python(self.fill_values.get(name))
                         dst = dsts[lvl][name]
+                        steps = self.round_to.get(name, {})
                         if lvl == tile_k:
                             if ram_level is not None:
                                 m_dst = dsts[ram_level][name]
@@ -795,6 +812,7 @@ class Pyramid:
                                     for j in range(tile_k + 1, (ram_level or 0) + 1)
                                 ],
                                 ram_box=self._box(ram_level or 0, name),
+                                round_steps=[steps.get(j) for j in range(lvl + 1)],
                             )
                         elif ram_level is not None and lvl >= ram_level:
                             box = self._box(lvl, name)
@@ -817,6 +835,8 @@ class Pyramid:
                                 on_region=on_region,
                                 timer=timer,
                                 skip_fill=self._skip_fill,
+                                round_step=steps.get(lvl),
+                                round_fill=fill,
                             )
                         else:
                             futures += self._write_var(
@@ -926,7 +946,52 @@ class Pyramid:
             timer=timer,
             box=self._box(lvl, name),
             skip_fill=self._skip_fill,
+            round_step=self.round_to.get(name, {}).get(lvl),
         )
+
+    def _check_round_to(self, coarsened_vars: list[str]) -> None:
+        """Raise if ``round_to`` names an unknown variable or level, a bad
+        step, or a variable that is not stored as floats."""
+        for name, steps in self.round_to.items():
+            if name not in coarsened_vars:
+                raise ValueError(
+                    f"round_to names {name!r}, which is not a coarsened "
+                    f"variable (have: {coarsened_vars})"
+                )
+            dtype = self.level_templates[0][name].dtype
+            if dtype.kind != "f" or name in self.packing:
+                raise TypeError(
+                    f"round_to needs a float variable; {name!r} is stored as "
+                    f"{'CF-packed integers' if name in self.packing else dtype}"
+                )
+            for lvl, step in steps.items():
+                if lvl not in self.level_templates:
+                    raise ValueError(
+                        f"round_to[{name!r}] names level {lvl}; the pyramid "
+                        f"has levels 0..{self.levels - 1}"
+                    )
+                if not (math.isfinite(step) and step > 0):
+                    raise ValueError(
+                        f"round_to[{name!r}][{lvl}] = {step!r}; need a finite step > 0"
+                    )
+
+    def _rounded_parents(
+        self, write_levels: list[int], tile_k: int, ram_level: int | None
+    ) -> dict[str, list[int]]:
+        """Per variable, the levels to be block-reduced from a parent that
+        ``round_to`` rounds in the store."""
+        out: dict[str, list[int]] = {}
+        for name, steps in self.round_to.items():
+            bad = [
+                lvl
+                for lvl in write_levels
+                if lvl > max(tile_k, 0)
+                and (ram_level is None or lvl < ram_level)
+                and lvl - 1 in steps
+            ]
+            if bad:
+                out[name] = bad
+        return out
 
     @property
     def _skip_fill(self) -> bool:
@@ -1340,8 +1405,10 @@ class Pyramid:
 
         Raises:
             NotImplementedError: If ``method`` has no ``xarray.coarsen``
-                equivalent. Use `write` for those.
+                equivalent, or ``round_to`` is set. Use `write` for those.
         """
+        if self.round_to:
+            raise NotImplementedError("round_to is applied only by write")
         ds_chain = self._coarsen_chain()
 
         root_ds = xr.Dataset(attrs=self.attrs)

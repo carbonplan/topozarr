@@ -153,6 +153,19 @@ def _is_all_fill(block: np.ndarray, fill_value: Any) -> bool:
     return bool((block == fill_value).all())
 
 
+def round_block(x: np.ndarray, step: float, fill: Any = None) -> np.ndarray:
+    """``x`` rounded to multiples of ``step`` in its own dtype, as a new array.
+
+    NaN and infinities pass through. With a finite ``fill``, cells equal to it
+    and valid cells that would round onto it keep their value, so the nodata
+    mask does not change.
+    """
+    out = (np.round(x / step) * step).astype(x.dtype, copy=False)
+    if fill is not None and np.isfinite(fill):
+        out = np.where((x == fill) | (out == fill), x, out)
+    return out
+
+
 def _sharding(dst: zarr.Array) -> ShardingCodec | None:
     """The array's sharding codec if ``write_shard`` can encode it: bytes then
     bytes-to-bytes codecs, inside and for the index, index at the end."""
@@ -324,13 +337,16 @@ def _write_regions(
     timer: RegionTimer | None,
     box: Region | None,
     skip_fill: bool,
+    round_step: float | None = None,
+    round_fill: Any = None,
 ) -> list[Future[None]]:
     """Submit a write of every region of ``dst`` (within ``box``) via ``get_block``.
 
     Returns the pending futures for the caller to drain. With ``skip_fill``,
     regions whose block is entirely ``dst.fill_value`` are not written.
     Besides saving the encode + upload, this avoids zarr's delete-on-empty-chunk behavior, which issues
-    a store delete per all-fill shard even on a fresh array.
+    a store delete per all-fill shard even on a fresh array. With
+    ``round_step``, each block is written rounded (see ``round_block``).
     """
     fill_value = dst.fill_value
 
@@ -340,6 +356,8 @@ def _write_regions(
         t1 = perf_counter()
         skipped = skip_fill and _is_all_fill(block, fill_value)
         if not skipped:
+            if round_step is not None:
+                block = round_block(block, round_step, round_fill)
             uploads.add(write_shard(dst, region, block))
         if timer is not None:
             timer.add(
@@ -416,6 +434,7 @@ def write_tiles(
     ram: np.ndarray | None = None,
     ram_steps: Sequence[tuple[tuple[int, ...], tuple[int, ...]]] = (),
     ram_box: Region | None = None,
+    round_steps: Sequence[float | None] = (),
 ) -> list[Future[None]]:
     """Write ``dsts[0]`` from ``values`` and each ``dsts[j]`` by reducing the
     tile written to ``dsts[j-1]`` by ``strides[j]``, one source read per tile.
@@ -427,6 +446,8 @@ def write_tiles(
     axes with stride 1 may be offset. With ``ram``, each tile is reduced on
     through ``ram_steps`` (stride, level shape) past the last dst and stored
     in ``ram``, which holds the ``ram_box`` part of that level.
+    ``round_steps[j]`` rounds what is written to ``dsts[j]`` (see
+    ``round_block``); the next level and ``ram`` are reduced from unrounded data.
     """
     if box is None:
         box = tuple(slice(0, n) for n in values.shape)
@@ -441,6 +462,7 @@ def write_tiles(
         read_s = perf_counter() - t0
         reduce_s = write_s = 0.0
         for j, dst in enumerate(dsts):
+            step = round_steps[j] if j < len(round_steps) else None
             if j:
                 t0 = perf_counter()
                 reduced = reduce_region(
@@ -457,6 +479,8 @@ def write_tiles(
             for sub in grid_regions(grid, region):
                 part = block[_local(sub, region)]
                 if not (skip_fill and _is_all_fill(part, dst.fill_value)):
+                    if step is not None:
+                        part = round_block(part, step, fill_value)
                     uploads.add(write_shard(dst, sub, part))
             write_s += perf_counter() - t0
         else:  # no break: every dst holds part of the tile, so ram may too
@@ -494,6 +518,7 @@ def downsample_level(
     timer: RegionTimer | None = None,
     box: Region | None = None,
     skip_fill: bool,
+    round_step: float | None = None,
 ) -> list[Future[None]]:
     """Block-reduce ``src`` into ``dst`` by integer ``stride`` per axis.
 
@@ -528,6 +553,8 @@ def downsample_level(
         timer=timer,
         box=box,
         skip_fill=skip_fill,
+        round_step=round_step,
+        round_fill=fill_value,
     )
 
 
@@ -540,6 +567,8 @@ def write_block(
     on_region: Callable[[], None] | None = None,
     timer: RegionTimer | None = None,
     skip_fill: bool,
+    round_step: float | None = None,
+    round_fill: Any = None,
 ) -> list[Future[None]]:
     """Write ``block``, the ``box`` part of ``dst`` held in memory, shard by shard."""
     return _write_regions(
@@ -550,4 +579,6 @@ def write_block(
         timer=timer,
         box=box,
         skip_fill=skip_fill,
+        round_step=round_step,
+        round_fill=round_fill,
     )
