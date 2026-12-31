@@ -57,6 +57,18 @@ pyramid.write("pyramid.zarr")
 
 For land cover, masks, or other class codes, use `method="nearest"` or `method="mode"` so that averaging doesn't invent new classes (see [Categorical data](examples/categorical.md)). `mode` builds each level from the one before, so coarse levels can differ from the source majority (see [Coarsening methods](design.md#coarsening-methods)).
 
+## Rounding overviews
+
+Overviews are for looking at, so they rarely need every bit of precision. Rounding a float variable to a fixed step before it is written makes it compress much better. `round_to` maps each variable to the levels to round and the step, in the variable's own units:
+
+```python
+pyramid = create_pyramid(ds, levels="auto")
+pyramid.round_to["dem"] = {lvl: 0.5 for lvl in range(1, pyramid.levels)}  # level 0 stays lossless
+pyramid.write("pyramid.zarr")
+```
+
+Each level is still computed from unrounded data, and nodata cells stay as they were. Power-of-two steps (`0.5`, `1/32`) compress better than decimal ones (`0.01`, `0.05`), because they leave trailing zero bits. On a large source, some levels may be built from the level above as it was stored, which would already be rounded. `write` raises before writing anything in that case; a larger `max_region_bytes` builds those levels in memory instead.
+
 ## Open as a DataTree
 
 Each level is a child group that covers the same extent at half the resolution of the level before it:
